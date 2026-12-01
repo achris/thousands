@@ -1,3 +1,9 @@
+## Project pointers
+
+- **Scope & product guardrails**: Read `STRATEGY.md` when scoping features, triaging issues, or reviewing specs.
+- **Review standards**: Read `CODING_STANDARDS.md` during `/code-review` or when adding workflows, feats, or adapters.
+- **Build & test gotcha**: `npm test` runs `vite build` (compiling `src/feats/index.ts` into the `dist/packs/academia-feats` LevelDB pack) and verifies PF2e contracts against `pf2e-<ver>-json-assets.zip` cached in `$PF2E_DATA_DIR`.
+
 ## Agent skills
 
 ### Issue tracker
