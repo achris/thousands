@@ -3,3 +3,5 @@ dist/
 module.zip
 *.log
 .DS_Store
+.agents/skills/
+.claude/skills/
