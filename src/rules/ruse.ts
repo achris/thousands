@@ -118,24 +118,9 @@ export function ruseTier(points: number): RuseTier {
   return RUSE_TIERS[0]!;
 }
 
-/** Returns the active Combat Ruse payoff tier for a RuseState snapshot. */
-export function ruseTierForState(state: RuseState): RuseTier {
-  return ruseTier(rusePoints(state));
-}
-
 /** Returns Worknesh's starting Chapter 3 clumsy/enfeebled condition value (0–4). */
 export function ruseConditionValue(points: number): 0 | 1 | 2 | 3 | 4 {
   return ruseTier(points).conditionValue;
-}
-
-/** Returns the exhibition betting payout in gp if the party wins their wager. */
-export function ruseBettingPayoutGp(points: number): 100 | 500 | 1000 | 2000 | 5000 {
-  return ruseTier(points).bettingPayoutGp;
-}
-
-/** Returns the bonus XP earned from Combat Ruse (30 XP at 8+ Ruse Points, else 0). */
-export function ruseBonusXp(points: number): 0 | 30 {
-  return ruseTier(points).bonusXp;
 }
 
 /** Formats a gold-piece amount with comma grouping (e.g. 1000 -> "1,000 gp"). */
@@ -325,10 +310,6 @@ export interface RuseDecayOutcome {
   nextValue: RuseConditionValue;
   shouldDelete: boolean;
   summary: string;
-}
-
-export function isRuseDecayKind(value: unknown): value is RuseDecayKind {
-  return value === "normal" || value === "crit";
 }
 
 export function ruseDecayAmount(kind: RuseDecayKind): 1 | 2 {

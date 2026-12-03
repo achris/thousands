@@ -9,6 +9,23 @@ import {
   type DegreeOfSuccess,
 } from "../src/rules/index.js";
 import {
+  applyRuseDecayEntry,
+  applyWorkneshRuseEffect,
+  describeRuseDecayEntry,
+  describeRuseEffectEntry,
+  findRuseEffectItems,
+  getRuseEffectValue,
+  handleRuseCombatUpdate,
+  ruseDecayEntryFromMessage,
+  ruseEffectEntryFromMessage,
+  type CombatLike,
+  type RuseDecayFlag,
+  type RuseEffectFlag,
+  type RuseEffectItem,
+  type RuseEffectTarget,
+  type RuseMessageLike,
+} from "../src/ruse/effect.js";
+import {
   RUSE_STATE_KEY,
   registerRuse,
   renderRuseCard,
@@ -17,32 +34,17 @@ import {
 } from "../src/ruse/foundry.js";
 import {
   RUSE_MATCH_OUTCOME_ID,
-  applyRuseDecayEntry,
   applyRuseEntry,
-  applyWorkneshRuseEffect,
-  describeRuseDecayEntry,
-  describeRuseEffectEntry,
   describeRuseEntry,
-  findRuseEffectItems,
   formatRuseSummary,
-  getRuseEffectValue,
-  handleRuseCombatUpdate,
   parseRuseOption,
-  ruseDecayEntryFromMessage,
-  ruseEffectEntryFromMessage,
   ruseEntryFromMessage,
   ruseOption,
   ruseSkillChoices,
   startRuse,
-  type CombatLike,
   type RuseActor,
-  type RuseDecayFlag,
-  type RuseEffectFlag,
-  type RuseEffectItem,
-  type RuseEffectTarget,
   type RuseFlag,
   type RuseMessageFlag,
-  type RuseMessageLike,
   type RusePick,
   type RuseStatistic,
   type RuseStore,
@@ -941,6 +943,107 @@ describe("Combat Ruse tracker workflow", () => {
       ),
     ).toBe(false);
     expect(posted).toHaveLength(3);
+  });
+
+  it("does not trigger turn-end decay on a same-round initiative shift where Worknesh remains the active combatant", async () => {
+    const worknesh = makeEffectTarget("w1", "Worknesh");
+    const reinforcement = makeEffectTarget("r1", "Arena Reinforcement");
+    const guard = makeEffectTarget("g1", "Arena Guard");
+    await applyWorkneshRuseEffect(worknesh, 3);
+
+    const store = makeStore({ points: 12 });
+    const posted: { text: string; data?: RuseMessageFlag; actor?: RuseActor | RuseEffectTarget }[] =
+      [];
+    const ui: Pick<RuseUi, "postRuse"> = {
+      postRuse: vi.fn(async (text, data, actor) => {
+        posted.push({ text, data, actor });
+      }),
+    };
+
+    const reinforcementCombatant = { id: "c-reinf", actor: reinforcement };
+    const workneshCombatant = { id: "c-worknesh", actor: worknesh };
+    const guardCombatant = { id: "c-guard", actor: guard };
+
+    // Reinforcement inserted above Worknesh shifts Worknesh from turn 0 to turn 1 in Round 1.
+    // Even though turn increased (0 -> 1), Worknesh is still the active combatant.
+    const shiftedWithCombatant: CombatLike = {
+      id: "combat-shift",
+      round: 1,
+      turn: 1,
+      combatant: { id: "c-worknesh", actor: worknesh },
+      previous: { round: 1, turn: 0, combatantId: "c-worknesh" },
+      turns: [reinforcementCombatant, workneshCombatant, guardCombatant],
+      combatants: [reinforcementCombatant, workneshCombatant, guardCombatant],
+    };
+    expect(
+      await handleRuseCombatUpdate(shiftedWithCombatant, { turn: 1 }, store, ui, {
+        isActiveGM: true,
+      }),
+    ).toBe(false);
+    expect(posted).toHaveLength(0);
+
+    // Same shift when `combat.combatant` is omitted (checked via `combat.turns[nextTurn]`).
+    const shiftedViaTurns: CombatLike = {
+      id: "combat-shift",
+      round: 1,
+      turn: 1,
+      previous: { round: 1, turn: 0, combatantId: "c-worknesh" },
+      turns: [reinforcementCombatant, workneshCombatant, guardCombatant],
+      combatants: [reinforcementCombatant, workneshCombatant, guardCombatant],
+    };
+    expect(
+      await handleRuseCombatUpdate(shiftedViaTurns, { turn: 1 }, store, ui, { isActiveGM: true }),
+    ).toBe(false);
+    expect(posted).toHaveLength(0);
+
+    // Same shift when combatants lack `id` and match by object reference.
+    const anonWorknesh = { actor: worknesh };
+    const shiftedByRef: CombatLike = {
+      id: "combat-shift",
+      round: 1,
+      turn: 1,
+      combatant: anonWorknesh,
+      previous: { round: 1, turn: 0 },
+      turns: [anonWorknesh, anonWorknesh],
+    };
+    expect(
+      await handleRuseCombatUpdate(shiftedByRef, { turn: 1 }, store, ui, { isActiveGM: true }),
+    ).toBe(false);
+    expect(posted).toHaveLength(0);
+
+    // When Worknesh's turn genuinely ends (turn 1 -> turn 2, Guard becomes active), decay card IS posted.
+    const endedTurn: CombatLike = {
+      id: "combat-shift",
+      round: 1,
+      turn: 2,
+      combatant: guardCombatant,
+      previous: { round: 1, turn: 1, combatantId: "c-worknesh" },
+      turns: [reinforcementCombatant, workneshCombatant, guardCombatant],
+      combatants: [reinforcementCombatant, workneshCombatant, guardCombatant],
+    };
+    expect(
+      await handleRuseCombatUpdate(endedTurn, { turn: 2 }, store, ui, { isActiveGM: true }),
+    ).toBe(true);
+    expect(posted).toHaveLength(1);
+    expect(posted[0]?.data).toMatchObject({ turnKey: "combat-shift:1:1", value: 3 });
+
+    // In a solo combat where Worknesh is the only combatant, advancing round 1 -> 2 DOES end Worknesh's turn.
+    const soloRoundAdvance: CombatLike = {
+      id: "combat-solo",
+      round: 2,
+      turn: 0,
+      combatant: workneshCombatant,
+      previous: { round: 1, turn: 0, combatantId: "c-worknesh" },
+      turns: [workneshCombatant],
+      combatants: [workneshCombatant],
+    };
+    expect(
+      await handleRuseCombatUpdate(soloRoundAdvance, { round: 2, turn: 0 }, store, ui, {
+        isActiveGM: true,
+      }),
+    ).toBe(true);
+    expect(posted).toHaveLength(2);
+    expect(posted[1]?.data).toMatchObject({ turnKey: "combat-solo:1:0", value: 3 });
   });
 });
 
@@ -1980,6 +2083,132 @@ describe("Combat Ruse Foundry adapter", () => {
     const btnsBeforeMissing = renderedButtons.length;
     renderRuseCard(missingDecayMsg, html, true);
     expect(cardTexts.at(-1)).toContain("Missing Boss");
+    expect(cardTexts.at(-1)).toContain("could not be found");
+    expect(renderedButtons.length).toBe(btnsBeforeMissing);
+  });
+
+  it("resolves unlinked synthetic token actor by targetUuid instead of mutating base world actor on message.actor", async () => {
+    const baseWorknesh = makeEffectTarget("w1", "Worknesh");
+    const tokenWorknesh = makeEffectTarget("w1", "Worknesh");
+    tokenWorknesh.uuid = "Scene.s1.Token.t1.Actor.w1";
+
+    const renderedButtons: { textContent: string; click?: () => Promise<void> }[] = [];
+    const cardTexts: string[] = [];
+    const stubDom = () => {
+      vi.stubGlobal("document", {
+        createElement: (tag: string) => {
+          const el: {
+            tag: string;
+            className: string;
+            textContent: string;
+            type: string;
+            disabled: boolean;
+            click?: () => Promise<void>;
+            append: (...children: { tag?: string; textContent?: string }[]) => void;
+            addEventListener: (e: string, fn: () => Promise<void>) => void;
+          } = {
+            tag,
+            className: "",
+            textContent: "",
+            type: "",
+            disabled: false,
+            append(...children) {
+              if (tag === "div") {
+                for (const c of children) {
+                  if (c.tag === "p") cardTexts.push(c.textContent ?? "");
+                  if (c.tag === "button") renderedButtons.push(c as typeof el);
+                }
+              }
+            },
+            addEventListener(e, fn) {
+              if (e === "click") el.click = fn;
+            },
+          };
+          return el;
+        },
+      });
+    };
+    const html = { querySelector: () => ({ append: vi.fn() }) } as unknown as HTMLElement;
+
+    // 1. Effect card: message.actor is the base world actor, targetUuid is the synthetic token actor on canvas.
+    stubFoundryEnv({
+      isGM: true,
+      actors: [baseWorknesh],
+      placeables: [{ actor: tokenWorknesh }],
+    });
+    stubDom();
+
+    const effectMsg: RuseMessageLike = {
+      actor: baseWorknesh,
+      flags: {
+        thousands: {
+          ruseEffect: {
+            kind: "effect",
+            id: "eff-synth-1",
+            value: 3,
+            targetName: "Worknesh",
+            targetId: "w1",
+            targetUuid: "Scene.s1.Token.t1.Actor.w1",
+          },
+        },
+      },
+      update: vi.fn(async () => undefined),
+    };
+
+    renderRuseCard(effectMsg, html, true);
+    await renderedButtons.at(-1)?.click?.();
+    expect(getRuseEffectValue(tokenWorknesh)).toBe(3);
+    expect(getRuseEffectValue(baseWorknesh)).toBe(0);
+    expect(baseWorknesh.createEmbeddedDocuments).not.toHaveBeenCalled();
+
+    // 2. Decay card: synthetic token actor resolved via fromUuidSync (e.g., off-canvas scene), never base world actor.
+    const offSceneToken = makeEffectTarget("w1", "Worknesh");
+    offSceneToken.uuid = "Scene.s2.Token.t9.Actor.w1";
+    await applyWorkneshRuseEffect(offSceneToken, 2);
+    await applyWorkneshRuseEffect(baseWorknesh, 4);
+
+    stubFoundryEnv({
+      isGM: true,
+      actors: [baseWorknesh],
+      placeables: [],
+      combats: [],
+    });
+    vi.stubGlobal("fromUuidSync", (uuid: string) =>
+      uuid === offSceneToken.uuid ? offSceneToken : null,
+    );
+    stubDom();
+
+    const decayMsg: RuseMessageLike = {
+      actor: baseWorknesh,
+      flags: {
+        thousands: {
+          ruseDecay: {
+            kind: "decay",
+            turnKey: "combat-synth:1:0",
+            combatId: "combat-synth",
+            round: 1,
+            turn: 0,
+            value: 2,
+            targetName: "Worknesh",
+            targetId: "w1",
+            targetUuid: "Scene.s2.Token.t9.Actor.w1",
+          },
+        },
+      },
+      update: vi.fn(async () => undefined),
+    };
+
+    renderRuseCard(decayMsg, html, true);
+    const decayNormalBtn = renderedButtons.at(-2)!;
+    expect(decayNormalBtn.textContent).toBe("Decay -1");
+    await decayNormalBtn.click?.();
+    expect(getRuseEffectValue(offSceneToken)).toBe(1);
+    expect(getRuseEffectValue(baseWorknesh)).toBe(4);
+
+    // 3. When the synthetic token actor no longer exists, do not fall back to the base world actor by id.
+    vi.stubGlobal("fromUuidSync", () => null);
+    const btnsBeforeMissing = renderedButtons.length;
+    renderRuseCard(decayMsg, html, true);
     expect(cardTexts.at(-1)).toContain("could not be found");
     expect(renderedButtons.length).toBe(btnsBeforeMissing);
   });

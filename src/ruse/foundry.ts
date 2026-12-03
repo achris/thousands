@@ -12,26 +12,28 @@ import {
 } from "../rules/index.js";
 import {
   applyRuseDecayEntry,
-  applyRuseEntry,
   applyWorkneshRuseEffect,
   describeRuseDecayEntry,
   describeRuseEffectEntry,
-  describeRuseEntry,
   handleRuseCombatUpdate,
   isRuseDecayFlag,
   isRuseEffectFlag,
   isRuseEffectTarget,
   ruseDecayEntryFromMessage,
   ruseEffectEntryFromMessage,
+  type CombatLike,
+  type CombatUpdateChanges,
+  type RuseEffectTarget,
+  type RuseMessageLike,
+  type RuseTargetRef,
+} from "./effect.js";
+import {
+  applyRuseEntry,
+  describeRuseEntry,
   ruseEntryFromMessage,
   ruseSkillChoices,
   startRuse,
-  type CombatLike,
-  type CombatUpdateChanges,
   type RuseActor,
-  type RuseEffectEntry,
-  type RuseEffectTarget,
-  type RuseMessageLike,
   type RusePick,
   type RuseStore,
   type RuseUi,
@@ -88,9 +90,12 @@ declare const foundry: {
     };
   };
 };
+declare const fromUuidSync: ((uuid: string) => unknown) | undefined;
 
 const RUSE_COMMAND = /^\s*\/ruse\s*$/i;
 export const RUSE_STATE_KEY = "ruseState";
+
+const esc = (value: string): string => foundry.utils.escapeHTML(value);
 
 export const worldRuseStore: RuseStore = {
   read: () => {
@@ -101,14 +106,12 @@ export const worldRuseStore: RuseStore = {
 };
 
 function buildSkillOptions(actor: RuseActor, allSkills: boolean): string {
-  const esc = (s: string) => foundry.utils.escapeHTML(s);
   return ruseSkillChoices(actor, allSkills)
     .map((s) => `<option value="${esc(s.slug)}">${esc(s.label)}</option>`)
     .join("");
 }
 
 function buildGmStatusHtml(state: RuseState): string {
-  const esc = (s: string) => foundry.utils.escapeHTML(s);
   const points = rusePoints(state);
   const tier = ruseTier(points);
   const matchText = state.matchOutcome
@@ -131,7 +134,6 @@ function buildGmStatusHtml(state: RuseState): string {
 }
 
 function buildGmEffectFieldsHtml(targets: readonly RuseEffectTarget[], state: RuseState): string {
-  const esc = (s: string) => foundry.utils.escapeHTML(s);
   const points = rusePoints(state);
   const value = ruseConditionValue(points);
   const targetHtml =
@@ -157,7 +159,6 @@ function parseGmAdjust(action: string, setPoints: number): RuseAdjustChange | nu
 
 const foundryRuseUi: RuseUi = {
   async pickRuse({ actors, isGM, state, effectTargets }) {
-    const esc = (s: string) => foundry.utils.escapeHTML(s);
     const first = actors[0];
     if (!isGM && !first) return null;
     const targets = effectTargets ?? [];
@@ -280,7 +281,6 @@ const foundryRuseUi: RuseUi = {
   },
   warn: (text) => ui.notifications.warn(text),
   postRuse: (text, data, actor) => {
-    const esc = (s: string) => foundry.utils.escapeHTML(s);
     const html = text
       .split("\n")
       .map((line) => `<p>${esc(line)}</p>`)
@@ -337,9 +337,18 @@ function collectEffectTargets(explicit?: unknown): RuseEffectTarget[] {
 
 function resolveRuseEffectTarget(
   message: RuseMessageLike,
-  entry: Pick<RuseEffectEntry, "targetId" | "targetUuid">,
+  ref: Pick<RuseTargetRef, "targetId" | "targetUuid">,
 ): RuseEffectTarget | null {
-  if (isRuseEffectTarget(message.actor)) return message.actor;
+  if (isRuseEffectTarget(message.actor)) {
+    const matchesTarget = ref.targetUuid
+      ? message.actor.uuid === ref.targetUuid
+      : !ref.targetId || message.actor.id === ref.targetId;
+    if (matchesTarget) return message.actor;
+  }
+  if (ref.targetUuid && typeof fromUuidSync === "function") {
+    const resolved = fromUuidSync(ref.targetUuid);
+    if (isRuseEffectTarget(resolved)) return resolved;
+  }
   const pool: RuseEffectTarget[] = [];
   const seen = new Set<RuseEffectTarget>();
   const add = (candidate: unknown) => {
@@ -355,12 +364,12 @@ function resolveRuseEffectTarget(
     for (const c of combat.turns ?? []) add(c.actor);
   }
   for (const actor of game.actors ?? []) add(actor);
-  if (entry.targetUuid) {
-    const byUuid = pool.find((a) => a.uuid === entry.targetUuid);
+  if (ref.targetUuid) {
+    const byUuid = pool.find((a) => a.uuid === ref.targetUuid);
     if (byUuid) return byUuid;
   }
-  if (entry.targetId) {
-    const byId = pool.find((a) => a.id === entry.targetId);
+  if (ref.targetId) {
+    const byId = pool.find((a) => a.id === ref.targetId && (!ref.targetUuid || !a.uuid));
     if (byId) return byId;
   }
   return null;
@@ -400,6 +409,53 @@ export async function ruse(actor?: RuseActor | RuseEffectTarget | null): Promise
   await startRuse(candidates, worldRuseStore, foundryRuseUi, { isGM: false });
 }
 
+interface RuseCardButton {
+  label: string;
+  onClick: () => Promise<unknown>;
+}
+
+function appendRuseCard(
+  html: HTMLElement,
+  message: RuseMessageLike,
+  text: string,
+  buttons: readonly RuseCardButton[] = [],
+): void {
+  const card = document.createElement("div");
+  card.className = "thousands-study thousands-ruse";
+  card.append(Object.assign(document.createElement("p"), { textContent: `Combat Ruse: ${text}` }));
+  if (buttons.length > 0) {
+    const els: HTMLButtonElement[] = [];
+    for (const spec of buttons) {
+      const button = Object.assign(document.createElement("button"), { textContent: spec.label });
+      button.type = "button";
+      button.addEventListener("click", async () => {
+        for (const el of els) el.disabled = true;
+        await spec.onClick();
+        await message.update({ [`flags.${MODULE_ID}.appliedAt`]: Date.now() });
+      });
+      els.push(button);
+    }
+    card.append(...els);
+  }
+  html.querySelector(".message-content")?.append(card);
+}
+
+function renderTargetCard<T extends RuseTargetRef>(
+  html: HTMLElement,
+  message: RuseMessageLike,
+  entry: T,
+  describe: (target: RuseEffectTarget) => { text: string; done: boolean },
+  buttons: (target: RuseEffectTarget) => readonly RuseCardButton[],
+): void {
+  const target = resolveRuseEffectTarget(message, entry);
+  if (!target) {
+    appendRuseCard(html, message, `target actor (${entry.targetName}) could not be found.`);
+    return;
+  }
+  const { text, done } = describe(target);
+  appendRuseCard(html, message, text, done ? [] : buttons(target));
+}
+
 export function renderRuseCard(
   message: RuseMessageLike,
   html: HTMLElement,
@@ -407,96 +463,51 @@ export function renderRuseCard(
   store: RuseStore = worldRuseStore,
 ): void {
   if (!isGM) return;
+
   const entry = ruseEntryFromMessage(message);
   if (entry) {
     const { text, done } = describeRuseEntry(store.read(), entry);
-    const card = document.createElement("div");
-    card.className = "thousands-study thousands-ruse";
-    card.append(
-      Object.assign(document.createElement("p"), { textContent: `Combat Ruse: ${text}` }),
+    appendRuseCard(
+      html,
+      message,
+      text,
+      done ? [] : [{ label: "Apply", onClick: () => applyRuseEntry(store, entry, foundryRuseUi) }],
     );
-    if (!done) {
-      const button = Object.assign(document.createElement("button"), { textContent: "Apply" });
-      button.type = "button";
-      button.addEventListener("click", async () => {
-        button.disabled = true;
-        await applyRuseEntry(store, entry, foundryRuseUi);
-        await message.update({ [`flags.${MODULE_ID}.appliedAt`]: Date.now() });
-      });
-      card.append(button);
-    }
-    html.querySelector(".message-content")?.append(card);
     return;
   }
 
   const effectEntry = ruseEffectEntryFromMessage(message);
   if (effectEntry) {
-    const target = resolveRuseEffectTarget(message, effectEntry);
-    const card = document.createElement("div");
-    card.className = "thousands-study thousands-ruse";
-    if (!target) {
-      card.append(
-        Object.assign(document.createElement("p"), {
-          textContent: `Combat Ruse: target actor (${effectEntry.targetName}) could not be found.`,
-        }),
-      );
-      html.querySelector(".message-content")?.append(card);
-      return;
-    }
-    const { text, done } = describeRuseEffectEntry(target, effectEntry);
-    card.append(
-      Object.assign(document.createElement("p"), { textContent: `Combat Ruse: ${text}` }),
+    renderTargetCard(
+      html,
+      message,
+      effectEntry,
+      (target) => describeRuseEffectEntry(target, effectEntry),
+      (target) => [
+        { label: "Apply", onClick: () => applyWorkneshRuseEffect(target, effectEntry.value) },
+      ],
     );
-    if (!done) {
-      const button = Object.assign(document.createElement("button"), { textContent: "Apply" });
-      button.type = "button";
-      button.addEventListener("click", async () => {
-        button.disabled = true;
-        await applyWorkneshRuseEffect(target, effectEntry.value);
-        await message.update({ [`flags.${MODULE_ID}.appliedAt`]: Date.now() });
-      });
-      card.append(button);
-    }
-    html.querySelector(".message-content")?.append(card);
     return;
   }
 
   const decayEntry = ruseDecayEntryFromMessage(message);
   if (!decayEntry) return;
-  const target = resolveRuseEffectTarget(message, decayEntry);
-  const card = document.createElement("div");
-  card.className = "thousands-study thousands-ruse";
-  if (!target) {
-    card.append(
-      Object.assign(document.createElement("p"), {
-        textContent: `Combat Ruse: target actor (${decayEntry.targetName}) could not be found.`,
-      }),
-    );
-    html.querySelector(".message-content")?.append(card);
-    return;
-  }
-  const { text, done } = describeRuseDecayEntry(store.read(), target, decayEntry);
-  card.append(Object.assign(document.createElement("p"), { textContent: `Combat Ruse: ${text}` }));
-  if (!done) {
-    const normalButton = Object.assign(document.createElement("button"), {
-      textContent: "Decay -1",
-    });
-    normalButton.type = "button";
-    const critButton = Object.assign(document.createElement("button"), {
-      textContent: "Decay -2 (Crit Hit)",
-    });
-    critButton.type = "button";
-    const runDecay = async (kind: "normal" | "crit") => {
-      normalButton.disabled = true;
-      critButton.disabled = true;
-      await applyRuseDecayEntry(store, target, decayEntry, kind);
-      await message.update({ [`flags.${MODULE_ID}.appliedAt`]: Date.now() });
-    };
-    normalButton.addEventListener("click", () => runDecay("normal"));
-    critButton.addEventListener("click", () => runDecay("crit"));
-    card.append(normalButton, critButton);
-  }
-  html.querySelector(".message-content")?.append(card);
+  renderTargetCard(
+    html,
+    message,
+    decayEntry,
+    (target) => describeRuseDecayEntry(store.read(), target, decayEntry),
+    (target) => [
+      {
+        label: "Decay -1",
+        onClick: () => applyRuseDecayEntry(store, target, decayEntry, "normal"),
+      },
+      {
+        label: "Decay -2 (Crit Hit)",
+        onClick: () => applyRuseDecayEntry(store, target, decayEntry, "crit"),
+      },
+    ],
+  );
 }
 
 export function runRuseCommand(): false {

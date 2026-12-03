@@ -13,20 +13,16 @@ import {
   buildWorkneshRuseEffect,
   formatGp,
   formatRuseMatchOutcome,
-  isRuseDecayKind,
   isRuseMatchOutcome,
   isRuseSkill,
   planRuse,
   planRuseDecay,
-  ruseBettingPayoutGp,
-  ruseBonusXp,
   ruseCheckDelta,
   ruseConditionValue,
   ruseDecayAmount,
   ruseMatchDelta,
   rusePoints,
   ruseTier,
-  ruseTierForState,
   type RuseState,
 } from "../../src/rules/index.js";
 
@@ -124,11 +120,9 @@ describe("Combat Ruse pure rules", () => {
       expect(tier.bettingPayoutGp).toBe(gp);
       expect(tier.bonusXp).toBe(xp);
       expect(ruseConditionValue(pts)).toBe(cond);
-      expect(ruseBettingPayoutGp(pts)).toBe(gp);
-      expect(ruseBonusXp(pts)).toBe(xp);
     }
 
-    expect(ruseTierForState({ points: 12 })).toMatchObject({
+    expect(ruseTier(rusePoints({ points: 12 }))).toMatchObject({
       tier: 3,
       conditionValue: 3,
       bettingPayoutGp: 2000,
@@ -311,9 +305,6 @@ describe("Combat Ruse pure rules", () => {
   });
 
   it("computes turn-end decay transitions (-1 normal, -2 critical hit, and deletion at <= 0)", () => {
-    expect(isRuseDecayKind("normal")).toBe(true);
-    expect(isRuseDecayKind("crit")).toBe(true);
-    expect(isRuseDecayKind("other")).toBe(false);
     expect(ruseDecayAmount("normal")).toBe(1);
     expect(ruseDecayAmount("crit")).toBe(2);
 
