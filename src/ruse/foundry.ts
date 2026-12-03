@@ -1,5 +1,14 @@
 import { MODULE_ID } from "../constants.js";
-import { RUSE_DEFAULT_DC, RUSE_ONCE_PER_ROUND_NOTE } from "../rules/index.js";
+import {
+  RUSE_DEFAULT_DC,
+  RUSE_ONCE_PER_ROUND_NOTE,
+  formatGp,
+  formatRuseMatchOutcome,
+  rusePoints,
+  ruseTier,
+  type RuseAdjustChange,
+  type RuseState,
+} from "../rules/index.js";
 import type { MessageLike } from "../study/chat.js";
 import {
   applyRuseEntry,
@@ -72,22 +81,81 @@ function buildSkillOptions(actor: RuseActor, allSkills: boolean): string {
     .join("");
 }
 
+function buildGmStatusHtml(state: RuseState): string {
+  const esc = (s: string) => foundry.utils.escapeHTML(s);
+  const points = rusePoints(state);
+  const tier = ruseTier(points);
+  const matchText = state.matchOutcome
+    ? formatRuseMatchOutcome(state.matchOutcome)
+    : "Not recorded";
+  const condText =
+    tier.conditionValue > 0
+      ? `clumsy ${tier.conditionValue}, enfeebled ${tier.conditionValue}`
+      : "None (0)";
+  const payoutText = formatGp(tier.bettingPayoutGp);
+  const xpText = tier.bonusXp > 0 ? `${tier.bonusXp} XP` : "None";
+  return [
+    `<div class="thousands-befriend-standings"><table class="thousands-standings"><tbody>`,
+    `<tr><th>Ruse Points</th><td>${esc(`${points} (Tier ${tier.tier}: ${tier.label})`)}</td></tr>`,
+    `<tr><th>Match Outcome</th><td>${esc(matchText)}</td></tr>`,
+    `<tr><th>Chapter 3 Conditions</th><td>${esc(condText)}</td></tr>`,
+    `<tr><th>Betting / Bonus XP</th><td>${esc(`${payoutText} | ${xpText}`)}</td></tr>`,
+    `</tbody></table></div>`,
+  ].join("");
+}
+
+function parseGmAdjust(action: string, setPoints: number): RuseAdjustChange | null {
+  if (action === "adj:1") return { mode: "delta", amount: 1 };
+  if (action === "adj:-1") return { mode: "delta", amount: -1 };
+  if (action === "adj:set") return { mode: "set", value: setPoints };
+  if (action === "adj:reset") return { mode: "reset" };
+  return null;
+}
+
 const foundryRuseUi: RuseUi = {
-  async pickRuse({ actors }) {
+  async pickRuse({ actors, isGM, state }) {
     const esc = (s: string) => foundry.utils.escapeHTML(s);
     const first = actors[0];
-    if (!first) return null;
+    if (!isGM && !first) return null;
     const showActorSelect = actors.length > 1;
     const actorOpts = actors.map((a, i) => `<option value="${i}">${esc(a.name)}</option>`).join("");
-    const content = [
-      ...(showActorSelect
-        ? [`<label>Character <select name="actor">${actorOpts}</select></label>`]
-        : [`<p class="thousands-character">Character: <strong>${esc(first.name)}</strong></p>`]),
-      `<label>Skill <select name="skill">${buildSkillOptions(first, false)}</select></label>`,
-      `<label><input type="checkbox" name="allSkills"> All skills</label>`,
-      `<label>DC <input type="number" name="dc" value="${RUSE_DEFAULT_DC}" min="1"></label>`,
-      `<p class="thousands-note">${esc(RUSE_ONCE_PER_ROUND_NOTE)}</p>`,
-    ].join("");
+    const rollFieldsHtml = first
+      ? [
+          ...(showActorSelect
+            ? [`<label>Character <select name="actor">${actorOpts}</select></label>`]
+            : [
+                `<p class="thousands-character">Character: <strong>${esc(first.name)}</strong></p>`,
+              ]),
+          `<label>Skill <select name="skill">${buildSkillOptions(first, false)}</select></label>`,
+          `<label><input type="checkbox" name="allSkills"> All skills</label>`,
+          `<label>DC <input type="number" name="dc" value="${RUSE_DEFAULT_DC}" min="1"></label>`,
+          `<p class="thousands-note">${esc(RUSE_ONCE_PER_ROUND_NOTE)}</p>`,
+        ].join("")
+      : "";
+
+    let content: string;
+    if (isGM) {
+      const gmState = state ?? {};
+      const currentPoints = rusePoints(gmState);
+      const actionOpts = [
+        `<option value="check"${first ? "" : " disabled"}>Roll Combat Ruse Check</option>`,
+        `<option value="match:won">Record Match Outcome: Party Won (-1)</option>`,
+        `<option value="match:lost">Record Match Outcome: Party Lost (+2)</option>`,
+        `<option value="adj:1">GM: +1 Ruse Point</option>`,
+        `<option value="adj:-1">GM: -1 Ruse Point</option>`,
+        `<option value="adj:set">GM: Set Ruse Points</option>`,
+        `<option value="adj:reset">GM: Reset Ruse Points</option>`,
+        `<option value="summary"${first ? "" : " selected"}>Whisper Chapter 3 Summary to GM</option>`,
+      ].join("");
+      content = [
+        buildGmStatusHtml(gmState),
+        `<label>Action <select name="action">${actionOpts}</select></label>`,
+        ...(first ? [`<div class="thousands-roll-fields">${rollFieldsHtml}</div>`] : []),
+        `<div class="thousands-set-points" style="display:none"><label>Set Ruse Points <input type="number" name="setPoints" value="${currentPoints}" min="0"></label></div>`,
+      ].join("");
+    } else {
+      content = rollFieldsHtml;
+    }
 
     const val = (b: PickButton, name: string) => b.form.elements.namedItem(name)?.value ?? "";
     const result = await foundry.applications.api.DialogV2.wait({
@@ -99,22 +167,52 @@ const foundryRuseUi: RuseUi = {
         const actorEl = root.querySelector<HTMLSelectElement>('select[name="actor"]');
         const skillEl = root.querySelector<HTMLSelectElement>('select[name="skill"]');
         const allSkillsEl = root.querySelector<HTMLInputElement>('input[name="allSkills"]');
-        if (!skillEl) return;
-        const syncSkills = () => {
-          const currentActor = (actorEl ? actors[Number(actorEl.value)] : undefined) ?? first;
-          const prev = skillEl.value;
-          skillEl.innerHTML = buildSkillOptions(currentActor, !!allSkillsEl?.checked);
-          if ([...(skillEl.options ?? [])].some((o) => o.value === prev)) skillEl.value = prev;
+        const actionEl = root.querySelector<HTMLSelectElement>('select[name="action"]');
+        const show = (sel: string, visible: boolean) => {
+          const el = root.querySelector<HTMLElement>(sel);
+          if (el) el.style.display = visible ? "" : "none";
         };
-        actorEl?.addEventListener("change", syncSkills);
-        allSkillsEl?.addEventListener("change", syncSkills);
+        if (first && skillEl) {
+          const syncSkills = () => {
+            const currentActor = (actorEl ? actors[Number(actorEl.value)] : undefined) ?? first;
+            const prev = skillEl.value;
+            skillEl.innerHTML = buildSkillOptions(currentActor, !!allSkillsEl?.checked);
+            if ([...(skillEl.options ?? [])].some((o) => o.value === prev)) skillEl.value = prev;
+          };
+          actorEl?.addEventListener("change", syncSkills);
+          allSkillsEl?.addEventListener("change", syncSkills);
+        }
+        if (isGM && actionEl) {
+          const syncAction = () => {
+            const act = actionEl.value;
+            show(".thousands-roll-fields", act === "check");
+            show(".thousands-set-points", act === "adj:set");
+          };
+          actionEl.addEventListener("change", syncAction);
+          syncAction();
+        }
       },
       buttons: [
         {
-          action: "roll",
-          label: "Roll Combat Ruse",
+          action: isGM ? "submit" : "roll",
+          label: isGM ? "Continue" : "Roll Combat Ruse",
           callback: (_e: unknown, b: PickButton): RusePick | null => {
-            const actor = showActorSelect ? (actors[Number(val(b, "actor"))] ?? first) : first;
+            if (isGM) {
+              const action = val(b, "action") || (first ? "check" : "summary");
+              if (action === "summary") return { mode: "summary" };
+              if (action === "match:won") return { mode: "match", outcome: "won" };
+              if (action === "match:lost") return { mode: "match", outcome: "lost" };
+              if (action.startsWith("adj:")) {
+                const change = parseGmAdjust(action, Number(val(b, "setPoints")) || 0);
+                return change ? { mode: "adjust", change } : null;
+              }
+              if (action !== "check") return null;
+            }
+            const actor = first
+              ? showActorSelect
+                ? (actors[Number(val(b, "actor"))] ?? first)
+                : first
+              : undefined;
             const skill = val(b, "skill") || undefined;
             const dc = Number(val(b, "dc")) || undefined;
             const allSkills = !!b.form.elements.namedItem("allSkills")?.checked;

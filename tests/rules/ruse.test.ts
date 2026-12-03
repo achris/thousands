@@ -1,13 +1,25 @@
 import { describe, expect, it } from "vitest";
 import {
+  RUSE_BONUS_XP,
+  RUSE_BONUS_XP_THRESHOLD,
   RUSE_DEFAULT_DC,
   RUSE_ONCE_PER_ROUND_NOTE,
   RUSE_SKILLS,
+  RUSE_TIERS,
   RUSE_TRAITS,
+  formatGp,
+  formatRuseMatchOutcome,
+  isRuseMatchOutcome,
   isRuseSkill,
   planRuse,
+  ruseBettingPayoutGp,
+  ruseBonusXp,
   ruseCheckDelta,
+  ruseConditionValue,
+  ruseMatchDelta,
   rusePoints,
+  ruseTier,
+  ruseTierForState,
   type RuseState,
 } from "../../src/rules/index.js";
 
@@ -77,5 +89,157 @@ describe("Combat Ruse pure rules", () => {
     });
     expect(clamped.summary).toContain("-1");
     expect(clamped.summary).toContain("0");
+  });
+
+  it("computes all five tier boundaries, Chapter 3 condition values (0–4), betting payouts, and 30 XP bonus", () => {
+    expect(RUSE_TIERS).toHaveLength(5);
+    expect(RUSE_BONUS_XP).toBe(30);
+    expect(RUSE_BONUS_XP_THRESHOLD).toBe(8);
+
+    const cases: [number, 0 | 1 | 2 | 3 | 4, 100 | 500 | 1000 | 2000 | 5000, 0 | 30][] = [
+      [-5, 0, 100, 0],
+      [0, 0, 100, 0],
+      [3, 0, 100, 0],
+      [4, 1, 500, 0],
+      [7, 1, 500, 0],
+      [8, 2, 1000, 30],
+      [11, 2, 1000, 30],
+      [12, 3, 2000, 30],
+      [15, 3, 2000, 30],
+      [16, 4, 5000, 30],
+      [25, 4, 5000, 30],
+    ];
+
+    for (const [pts, cond, gp, xp] of cases) {
+      const tier = ruseTier(pts);
+      expect(tier.tier).toBe(cond);
+      expect(tier.conditionValue).toBe(cond);
+      expect(tier.bettingPayoutGp).toBe(gp);
+      expect(tier.bonusXp).toBe(xp);
+      expect(ruseConditionValue(pts)).toBe(cond);
+      expect(ruseBettingPayoutGp(pts)).toBe(gp);
+      expect(ruseBonusXp(pts)).toBe(xp);
+    }
+
+    expect(ruseTierForState({ points: 12 })).toMatchObject({
+      tier: 3,
+      conditionValue: 3,
+      bettingPayoutGp: 2000,
+      bonusXp: 30,
+    });
+    expect(formatGp(100)).toBe("100 gp");
+    expect(formatGp(500)).toBe("500 gp");
+    expect(formatGp(1000)).toBe("1,000 gp");
+    expect(formatGp(2000)).toBe("2,000 gp");
+    expect(formatGp(5000)).toBe("5,000 gp");
+  });
+
+  it("computes match outcomes (Party Won: -1, Party Lost: +2) with minimum-0 clamping", () => {
+    expect(isRuseMatchOutcome("won")).toBe(true);
+    expect(isRuseMatchOutcome("lost")).toBe(true);
+    expect(isRuseMatchOutcome("draw")).toBe(false);
+    expect(ruseMatchDelta("won")).toBe(-1);
+    expect(ruseMatchDelta("lost")).toBe(2);
+    expect(formatRuseMatchOutcome("won")).toBe("Party Won");
+    expect(formatRuseMatchOutcome("lost")).toBe("Party Lost");
+
+    const start: RuseState = { points: 6 };
+    const won = planRuse(start, { kind: "match", outcome: "won" });
+    expect(won).toMatchObject({
+      previousPoints: 6,
+      nextPoints: 5,
+      delta: -1,
+      nextState: { points: 5, matchOutcome: "won" },
+    });
+    expect(won.summary).toContain("Party Won");
+    expect(won.summary).toContain("-1");
+    expect(won.summary).toContain("6 → 5");
+    expect(start).toEqual({ points: 6 });
+
+    const lost = planRuse(start, { kind: "match", outcome: "lost" });
+    expect(lost).toMatchObject({
+      previousPoints: 6,
+      nextPoints: 8,
+      delta: 2,
+      nextState: { points: 8, matchOutcome: "lost" },
+    });
+    expect(lost.summary).toContain("Party Lost");
+    expect(lost.summary).toContain("+2");
+    expect(lost.summary).toContain("6 → 8");
+
+    const wonAtZero = planRuse({ points: 0 }, { kind: "match", outcome: "won" });
+    expect(wonAtZero).toMatchObject({
+      previousPoints: 0,
+      nextPoints: 0,
+      delta: 0,
+      nextState: { points: 0, matchOutcome: "won" },
+    });
+    expect(wonAtZero.summary).toContain("minimum 0");
+  });
+
+  it("computes direct adjustments (+1, -1, Set, Reset) with minimum-0 clamping", () => {
+    const start: RuseState = { points: 4, matchOutcome: "lost" };
+
+    const plus1 = planRuse(start, { kind: "adjust", change: { mode: "delta", amount: 1 } });
+    expect(plus1).toMatchObject({
+      previousPoints: 4,
+      nextPoints: 5,
+      delta: 1,
+      nextState: { points: 5, matchOutcome: "lost" },
+    });
+    expect(plus1.summary).toContain("+1");
+    expect(plus1.summary).toContain("4 → 5");
+
+    const minus1 = planRuse(start, { kind: "adjust", change: { mode: "delta", amount: -1 } });
+    expect(minus1).toMatchObject({
+      previousPoints: 4,
+      nextPoints: 3,
+      delta: -1,
+      nextState: { points: 3, matchOutcome: "lost" },
+    });
+    expect(minus1.summary).toContain("-1");
+    expect(minus1.summary).toContain("4 → 3");
+
+    const minusAtZero = planRuse(
+      { points: 0 },
+      { kind: "adjust", change: { mode: "delta", amount: -1 } },
+    );
+    expect(minusAtZero).toMatchObject({
+      previousPoints: 0,
+      nextPoints: 0,
+      delta: 0,
+      nextState: { points: 0 },
+    });
+
+    const setHigher = planRuse(start, { kind: "adjust", change: { mode: "set", value: 12 } });
+    expect(setHigher).toMatchObject({
+      previousPoints: 4,
+      nextPoints: 12,
+      delta: 8,
+      nextState: { points: 12, matchOutcome: "lost" },
+    });
+    expect(setHigher.summary).toContain("12");
+    expect(setHigher.summary).toContain("4 → 12");
+
+    const setNegative = planRuse(start, { kind: "adjust", change: { mode: "set", value: -7 } });
+    expect(setNegative).toMatchObject({
+      previousPoints: 4,
+      nextPoints: 0,
+      delta: -4,
+      nextState: { points: 0, matchOutcome: "lost" },
+    });
+
+    const reset = planRuse(start, { kind: "adjust", change: { mode: "reset" } });
+    expect(reset).toMatchObject({
+      previousPoints: 4,
+      nextPoints: 0,
+      delta: -4,
+      nextState: { points: 0 },
+    });
+    expect(reset.nextState.matchOutcome).toBeUndefined();
+    expect(reset.summary).toContain("Reset");
+    expect(reset.summary).toContain("4 → 0");
+    // Input state is not mutated.
+    expect(start).toEqual({ points: 4, matchOutcome: "lost" });
   });
 });
