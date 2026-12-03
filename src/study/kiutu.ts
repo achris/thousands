@@ -5,6 +5,7 @@ import {
   KIUTU_RP_XP,
   KIUTU_SKILLS,
   kiutuChapter2Summary,
+  normalizeKiutuAdjustment,
   normalizeKiutuState,
   planKiutu,
   replayKiutu,
@@ -12,6 +13,7 @@ import {
   type KiutuOperation,
   type KiutuState,
 } from "../rules/index.js";
+import type { ActorLike, AppliedRecord, StudyEntry } from "./academia.js";
 import type { MessageLike } from "./chat.js";
 import type { StatisticLike, StudyActor } from "./roll.js";
 
@@ -81,10 +83,14 @@ export function kiutuOpKey(op: KiutuOperation): string {
       return `bloodsalt-research:${op.actorId}:${op.month}:${op.degree}`;
     case "next-month":
       return "next-month";
-    case "adjust":
-      return op.change.mode === "delta"
-        ? `adjust:delta:${Number.isFinite(op.change.amount) ? Math.trunc(op.change.amount) : 0}`
-        : `adjust:set:${Number.isFinite(op.change.rp) ? Math.floor(op.change.rp) : 0}`;
+    case "adjust": {
+      const normalized =
+        normalizeKiutuAdjustment(op.change) ??
+        (op.change.mode === "delta" ? { mode: "delta", amount: 0 } : { mode: "set", rp: 0 });
+      return normalized.mode === "delta"
+        ? `adjust:delta:${normalized.amount}`
+        : `adjust:set:${normalized.rp}`;
+    }
     case "reset":
       return "reset";
   }
@@ -95,8 +101,9 @@ function isValidKiutuFlagOp(op: unknown): op is KiutuOperation {
   const candidate = op as KiutuOperation;
   if (candidate.kind === "check") return true;
   if (candidate.kind === "adjust" && candidate.change && typeof candidate.change === "object") {
-    if (candidate.change.mode === "delta") return Number.isFinite(candidate.change.amount);
-    if (candidate.change.mode === "set") return Number.isFinite(candidate.change.rp);
+    if (candidate.change.mode === "delta" || candidate.change.mode === "set") {
+      return normalizeKiutuAdjustment(candidate.change) !== null;
+    }
   }
   return false;
 }
@@ -180,6 +187,45 @@ export async function resetKiutu(store: KiutuStore, id: string): Promise<KiutuSt
   const op: KiutuOperation = { kind: "reset" };
   await applyKiutuEntry(store, { id, key: kiutuOpKey(op), op });
   return normalizeKiutuState(store.read());
+}
+
+/** Syncs a Bloodsalt Practical Research outcome or Bloodsalt/Kiutu Downtime Skip into the party Kiutu store. */
+export async function syncStudyToKiutu(
+  store: KiutuStore,
+  actor: Pick<ActorLike, "id" | "name">,
+  entry: StudyEntry,
+  record: Pick<AppliedRecord, "result">,
+): Promise<void> {
+  const isDowntimeSkip =
+    entry.degree === "skipped" &&
+    (entry.activity === "kiutu" ||
+      (entry.activity === "practical-research" &&
+        (entry.site === "bloodsalt" || (entry.site === undefined && entry.month !== undefined))));
+  const isBloodsaltResearch =
+    entry.activity === "practical-research" &&
+    entry.site === "bloodsalt" &&
+    record.result !== undefined;
+  if (!isDowntimeSkip && !isBloodsaltResearch) return;
+  const stored = store.read();
+  const existingOp = stored.history?.find((r) => r.id === entry.id)?.op;
+  const existingMonth = existingOp && "month" in existingOp ? existingOp.month : undefined;
+  const month = entry.month ?? existingMonth ?? normalizeKiutuState(stored).month;
+  const actorId = actor.id ?? actor.name ?? "unknown";
+  const op: KiutuOperation = isDowntimeSkip
+    ? {
+        kind: "downtime-skip",
+        actorId,
+        ...(actor.name ? { actorName: actor.name } : {}),
+        month,
+      }
+    : {
+        kind: "bloodsalt-research",
+        actorId,
+        ...(actor.name ? { actorName: actor.name } : {}),
+        month,
+        degree: record.result!,
+      };
+  await applyKiutuEntry(store, kiutuEntryFromOperation(entry.id, op));
 }
 
 /** Formats the GM-only Chapter 2 Rebuild Kiutu summary from party Bloodsalt/Kiutu state. */

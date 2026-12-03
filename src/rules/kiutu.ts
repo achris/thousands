@@ -172,6 +172,16 @@ function recordParticipation(
   };
 }
 
+/** Normalizes a direct Restoration Points adjustment to integer values, or null if non-finite. */
+export function normalizeKiutuAdjustment(change: KiutuAdjustment): KiutuAdjustment | null {
+  if (change.mode === "delta") {
+    return Number.isFinite(change.amount)
+      ? { mode: "delta", amount: Math.trunc(change.amount) }
+      : null;
+  }
+  return Number.isFinite(change.rp) ? { mode: "set", rp: Math.floor(change.rp) } : null;
+}
+
 export function planKiutu(rawState: Partial<KiutuState>, op: KiutuOperation): KiutuPlan {
   const state = normalizeKiutuState(rawState);
   if (op.kind === "next-month") {
@@ -194,8 +204,11 @@ export function planKiutu(rawState: Partial<KiutuState>, op: KiutuOperation): Ki
   }
   if (op.kind === "adjust") {
     const rpBefore = state.rp;
-    if (op.change.mode === "delta") {
-      const amount = Number.isFinite(op.change.amount) ? Math.trunc(op.change.amount) : 0;
+    const normalized =
+      normalizeKiutuAdjustment(op.change) ??
+      (op.change.mode === "delta" ? { mode: "delta", amount: 0 } : { mode: "set", rp: 0 });
+    if (normalized.mode === "delta") {
+      const { amount } = normalized;
       const rawAfter = rpBefore + amount;
       const rpAfter = Math.max(0, rawAfter);
       const delta = rpAfter - rpBefore;
@@ -212,7 +225,7 @@ export function planKiutu(rawState: Partial<KiutuState>, op: KiutuOperation): Ki
             : `Restoration Points ${rpBefore} → ${rpAfter} (no change).`;
       return { nextState, rpBefore, rpAfter, delta, grantsNextMonthBonus: false, summary };
     }
-    const rawTarget = Number.isFinite(op.change.rp) ? Math.floor(op.change.rp) : 0;
+    const rawTarget = normalized.rp;
     const clamped = rawTarget < 0;
     const rpAfter = Math.max(0, rawTarget);
     const delta = rpAfter - rpBefore;

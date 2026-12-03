@@ -137,9 +137,10 @@ export const worldKiutuStore: KiutuStore = {
   write: (state) => game.settings.set(MODULE_ID, KIUTU_STATE_KEY, state),
 };
 
+const esc = (s: string) => foundry.utils.escapeHTML(s);
+
 /** Renders the GM-only Bloodsalt/Kiutu status section inside the `/research` dialog. */
 export function renderKiutuStatus(rawState?: Partial<KiutuState>): string {
-  const esc = (s: string) => foundry.utils.escapeHTML(s);
   const state = normalizeKiutuState(rawState);
   const status = kiutuMonthStatus(state);
   const monthLabel =
@@ -149,7 +150,9 @@ export function renderKiutuStatus(rawState?: Partial<KiutuState>): string {
   const bonusActive = isKiutuBonusActive(state);
   const bonusEarnedNext = hasNextMonthBonus(state);
   const bonusText = bonusActive
-    ? `Active (from Month ${state.month - 1} Critical Success)`
+    ? bonusEarnedNext
+      ? `Active (from Month ${state.month - 1} Critical Success); earned for Month ${state.month + 1}`
+      : `Active (from Month ${state.month - 1} Critical Success)`
     : bonusEarnedNext
       ? `Inactive (earned for Month ${state.month + 1})`
       : "Inactive";
@@ -178,7 +181,6 @@ export function renderKiutuStatus(rawState?: Partial<KiutuState>): string {
 
 /** Escapes and formats a multi-line Chapter 2 GM summary for a whispered chat card. */
 export function renderKiutuSummaryHtml(text: string): string {
-  const esc = (s: string) => foundry.utils.escapeHTML(s);
   return [
     `<div class="thousands-kiutu-summary">`,
     ...text.split("\n").map((line) => `<p>${esc(line)}</p>`),
@@ -250,9 +252,7 @@ export const STUDY_SETTINGS = {
 
 const foundryUi: StudyUi & ResearchUi & PromoteUi = {
   async pick(title, choices, allowed, notes) {
-    const options = choices.map(
-      (c, i) => `<option value="${i}">${foundry.utils.escapeHTML(c.label)}</option>`,
-    );
+    const options = choices.map((c, i) => `<option value="${i}">${esc(c.label)}</option>`);
     const picked = (button: PickButton): CheckChoice | undefined =>
       choices[Number(button.form.elements.namedItem("check")?.value)];
     const buttons = (["study", "cram"] as const)
@@ -264,7 +264,7 @@ const foundryUi: StudyUi & ResearchUi & PromoteUi = {
         callback: (_event: unknown, button: PickButton) => ({ activity, choice: picked(button) }),
       }));
     const advantageHtml = notes?.length
-      ? `<p>Classroom Advantage: ${foundry.utils.escapeHTML(notes.join(", "))}</p>`
+      ? `<p>Classroom Advantage: ${esc(notes.join(", "))}</p>`
       : "";
     const result = await foundry.applications.api.DialogV2.wait({
       window: { title },
@@ -276,7 +276,6 @@ const foundryUi: StudyUi & ResearchUi & PromoteUi = {
     return answer?.choice ? { activity: answer.activity, choice: answer.choice } : null;
   },
   async pickResearch(actors, options) {
-    const esc = (s: string) => foundry.utils.escapeHTML(s);
     const initialActivity: ResearchActivity = options?.initialActivity ?? "practical-research";
     const actorOpts = actors.map((a, i) => `<option value="${i}">${esc(a.name)}</option>`);
     const state = readState(actors[0]!);
@@ -418,8 +417,9 @@ const foundryUi: StudyUi & ResearchUi & PromoteUi = {
             if (activity === "kiutu") {
               return { activity, actor, skill, dc };
             }
-            const kind = val(b, "kind") as BranchKind;
-            if (kind !== "primary" && kind !== "secondary") return null;
+            const rawKind = val(b, "kind");
+            const kind: BranchKind | undefined =
+              rawKind === "primary" || rawKind === "secondary" ? rawKind : undefined;
             const rawSite = val(b, "site");
             const site = isResearchSiteId(rawSite) ? rawSite : undefined;
             const telepathy = !!b.form.elements.namedItem("telepathy")?.checked;
@@ -432,7 +432,6 @@ const foundryUi: StudyUi & ResearchUi & PromoteUi = {
           action: "next-month",
           label: "Next Month",
           callback: (): ResearchPick => ({
-            actor: actors[0]!,
             kiutuAction: { kind: "next-month" },
           }),
         },
@@ -440,7 +439,6 @@ const foundryUi: StudyUi & ResearchUi & PromoteUi = {
           action: "kiutu-rp-plus",
           label: "+1 RP",
           callback: (): ResearchPick => ({
-            actor: actors[0]!,
             kiutuAction: { kind: "adjust", change: { mode: "delta", amount: 1 } },
           }),
         },
@@ -448,7 +446,6 @@ const foundryUi: StudyUi & ResearchUi & PromoteUi = {
           action: "kiutu-rp-minus",
           label: "-1 RP",
           callback: (): ResearchPick => ({
-            actor: actors[0]!,
             kiutuAction: { kind: "adjust", change: { mode: "delta", amount: -1 } },
           }),
         },
@@ -459,7 +456,6 @@ const foundryUi: StudyUi & ResearchUi & PromoteUi = {
             const raw = val(b, "kiutuSetRp").trim();
             const rp = raw === "" ? Number.NaN : Number(raw);
             return {
-              actor: actors[0]!,
               kiutuAction: { kind: "adjust", change: { mode: "set", rp } },
             };
           },
@@ -468,7 +464,6 @@ const foundryUi: StudyUi & ResearchUi & PromoteUi = {
           action: "kiutu-reset",
           label: "Reset",
           callback: (): ResearchPick => ({
-            actor: actors[0]!,
             kiutuAction: { kind: "reset" },
           }),
         },
@@ -476,7 +471,6 @@ const foundryUi: StudyUi & ResearchUi & PromoteUi = {
           action: "kiutu-summary",
           label: "Post GM Summary",
           callback: (): ResearchPick => ({
-            actor: actors[0]!,
             kiutuAction: { kind: "summary" },
           }),
         },
@@ -486,7 +480,6 @@ const foundryUi: StudyUi & ResearchUi & PromoteUi = {
     return (result as ResearchPick | null) ?? null;
   },
   async pickPromote(actors, partyMembers) {
-    const esc = (s: string) => foundry.utils.escapeHTML(s);
     const hasParty = partyMembers.length > 0;
     const first = actors[0] ?? partyMembers[0]!;
     const targetOpts = [
@@ -553,7 +546,6 @@ const foundryUi: StudyUi & ResearchUi & PromoteUi = {
   },
   warn: (text) => ui.notifications.warn(text),
   postPromote: (actors, data) => {
-    const esc = (s: string) => foundry.utils.escapeHTML(s);
     const who = actors.length > 1 ? "The party" : actors[0]!.name;
     const speaker =
       actors.length === 1
@@ -570,8 +562,8 @@ const foundryUi: StudyUi & ResearchUi & PromoteUi = {
       speaker: ChatMessage.getSpeaker({ actor }),
       content:
         activity === "kiutu"
-          ? `<p>${foundry.utils.escapeHTML(actor.name)} must skip this Rebuild Kiutu opportunity after a critical failure.</p>`
-          : `<p>${foundry.utils.escapeHTML(actor.name)} must skip this opportunity after a critical failure.</p>`,
+          ? `<p>${esc(actor.name)} must skip this Rebuild Kiutu opportunity after a critical failure.</p>`
+          : `<p>${esc(actor.name)} must skip this opportunity after a critical failure.</p>`,
       flags: {
         [MODULE_ID]: {
           skip: id,
@@ -583,22 +575,20 @@ const foundryUi: StudyUi & ResearchUi & PromoteUi = {
   postResearch: (actor, data) => {
     const branchId = readState(actor).branches[data.kind]?.id;
     const branchLabel = branchId ? BRANCHES[branchId].label : data.kind;
-    const site = data.site
-      ? ` at ${foundry.utils.escapeHTML(RESEARCH_SITES[data.site].label)}`
-      : "";
+    const site = data.site ? ` at ${esc(RESEARCH_SITES[data.site].label)}` : "";
     const checkParts = [data.check, data.dc ? `DC ${data.dc}` : ""].filter(Boolean).join(" ");
-    const check = checkParts ? ` (${foundry.utils.escapeHTML(checkParts)})` : "";
-    const note = data.note ? ` — ${foundry.utils.escapeHTML(data.note)}` : "";
+    const check = checkParts ? ` (${esc(checkParts)})` : "";
+    const note = data.note ? ` — ${esc(data.note)}` : "";
     return ChatMessage.create({
       speaker: ChatMessage.getSpeaker({ actor }),
-      content: `<p>${foundry.utils.escapeHTML(actor.name)} completes Practical Research${site} for ${foundry.utils.escapeHTML(branchLabel)}${check}: ${DEGREE_LABELS[data.degree]}${note}.</p>`,
+      content: `<p>${esc(actor.name)} completes Practical Research${site} for ${esc(branchLabel)}${check}: ${DEGREE_LABELS[data.degree]}${note}.</p>`,
       flags: { [MODULE_ID]: { research: data } },
     });
   },
   postKiutu: (text, data) =>
     ChatMessage.create({
       speaker: ChatMessage.getSpeaker({ alias: "Rebuild Kiutu" }),
-      content: `<p>${foundry.utils.escapeHTML(text)}</p>`,
+      content: `<p>${esc(text)}</p>`,
       whisper: ChatMessage.getWhisperRecipients("GM").map((u) => u.id),
       flags: { [MODULE_ID]: { kiutu: data } },
     }),
@@ -711,7 +701,7 @@ export async function resolveActorLevelUp(
     if (planStudy(state, entry).record.delta <= 0) return;
     await ChatMessage.create({
       speaker: ChatMessage.getSpeaker({ actor }),
-      content: `<p>${foundry.utils.escapeHTML(actor.name)} reaches level ${newLevel} and auto-advances the ${foundry.utils.escapeHTML(BRANCHES[branch.id].label)} primary branch.</p>`,
+      content: `<p>${esc(actor.name)} reaches level ${newLevel} and auto-advances the ${esc(BRANCHES[branch.id].label)} primary branch.</p>`,
       flags: { [MODULE_ID]: { autoAdvance: { id: entry.id, fromLevel, level: newLevel, cap } } },
     });
     return;
@@ -724,7 +714,7 @@ export async function resolveActorLevelUp(
     const id = foundry.utils.randomID();
     await ChatMessage.create({
       speaker: ChatMessage.getSpeaker({ actor }),
-      content: `<p>${foundry.utils.escapeHTML(actor.name)} reaches level ${newLevel} and resolves the ${foundry.utils.escapeHTML(BRANCHES[branch.id].label)} branch star.</p>`,
+      content: `<p>${esc(actor.name)} reaches level ${newLevel} and resolves the ${esc(BRANCHES[branch.id].label)} branch star.</p>`,
       flags: { [MODULE_ID]: { star: { id, kind, level: newLevel } } },
     });
   }
@@ -772,9 +762,42 @@ export async function promptCramFatigue(actor: StudyActor): Promise<void> {
   const id = foundry.utils.randomID();
   await ChatMessage.create({
     speaker: ChatMessage.getSpeaker({ actor }),
-    content: `<p>${foundry.utils.escapeHTML(actor.name)} must attempt a @Check[flat|dc:${CRAM_FLAT_DC}|options:${fatigueOption(id)}] flat check against Cram fatigue.</p>`,
+    content: `<p>${esc(actor.name)} must attempt a @Check[flat|dc:${CRAM_FLAT_DC}|options:${fatigueOption(id)}] flat check against Cram fatigue.</p>`,
     flags: { [MODULE_ID]: { fatigue: id } },
   });
+}
+
+function appendApplyCard(
+  message: MessageLike,
+  html: HTMLElement,
+  options: {
+    className: string;
+    prefix: string;
+    text: string;
+    done: boolean;
+    isGM: boolean;
+    onApply: () => Promise<unknown>;
+  },
+): void {
+  const card = document.createElement("div");
+  card.className = options.className;
+  card.append(
+    Object.assign(document.createElement("p"), {
+      textContent: `${options.prefix}: ${options.text}`,
+    }),
+  );
+  if (options.isGM && !options.done) {
+    const button = Object.assign(document.createElement("button"), { textContent: "Apply" });
+    button.type = "button";
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      await options.onApply();
+      // Touching the message re-renders the card for everyone.
+      await message.update({ [`flags.${MODULE_ID}.appliedAt`]: Date.now() });
+    });
+    card.append(button);
+  }
+  html.querySelector(".message-content")?.append(card);
 }
 
 /** Adds the academia result, and for the GM an Apply button, to a rendered Study message. */
@@ -788,23 +811,15 @@ function renderStudyCard(
   const actor = message.actor;
   if (!entry || !actor) return;
   const { text, done } = describeEntry(actor, entry);
-  const card = document.createElement("div");
   const isKiutuSkip = entry.activity === "kiutu" && entry.degree === "skipped";
-  card.className = isKiutuSkip ? "thousands-study thousands-kiutu" : "thousands-study";
-  const prefix = isKiutuSkip ? "Rebuild Kiutu" : "Academia";
-  card.append(Object.assign(document.createElement("p"), { textContent: `${prefix}: ${text}` }));
-  if (isGM && !done) {
-    const button = Object.assign(document.createElement("button"), { textContent: "Apply" });
-    button.type = "button";
-    button.addEventListener("click", async () => {
-      button.disabled = true;
-      await applyStudy(actor, entry, kiutuStore);
-      // Touching the message re-renders the card for everyone.
-      await message.update({ [`flags.${MODULE_ID}.appliedAt`]: Date.now() });
-    });
-    card.append(button);
-  }
-  html.querySelector(".message-content")?.append(card);
+  appendApplyCard(message, html, {
+    className: isKiutuSkip ? "thousands-study thousands-kiutu" : "thousands-study",
+    prefix: isKiutuSkip ? "Rebuild Kiutu" : "Academia",
+    text,
+    done,
+    isGM,
+    onApply: () => applyStudy(actor, entry, kiutuStore),
+  });
 }
 
 function resolvePromoteTargets(message: MessageLike, actorIds?: readonly string[]): PromoteActor[] {
@@ -825,20 +840,16 @@ export function renderPromoteCard(message: MessageLike, html: HTMLElement, isGM:
   const targets = resolvePromoteTargets(message, entry.actorIds);
   if (targets.length === 0) return;
   const { text, done } = describePromote(targets, entry);
-  const card = document.createElement("div");
-  card.className = "thousands-study thousands-promote";
-  card.append(Object.assign(document.createElement("p"), { textContent: `Academia: ${text}` }));
-  if (isGM && !done) {
-    const button = Object.assign(document.createElement("button"), { textContent: "Apply" });
-    button.type = "button";
-    button.addEventListener("click", async () => {
-      button.disabled = true;
+  appendApplyCard(message, html, {
+    className: "thousands-study thousands-promote",
+    prefix: "Academia",
+    text,
+    done,
+    isGM,
+    onApply: async () => {
       for (const actor of targets) await applyPromote(actor, entry);
-      await message.update({ [`flags.${MODULE_ID}.appliedAt`]: Date.now() });
-    });
-    card.append(button);
-  }
-  html.querySelector(".message-content")?.append(card);
+    },
+  });
 }
 
 /** Adds the spoiler-free Rebuild Kiutu result, and for the GM an Apply button, to a rendered chat message. */
@@ -852,22 +863,14 @@ export function renderKiutuCard(
   if (!entry) return;
   if (entry.op.kind === "adjust" && !isGM) return;
   const { text, done } = describeKiutuEntry(store.read(), entry);
-  const card = document.createElement("div");
-  card.className = "thousands-study thousands-kiutu";
-  card.append(
-    Object.assign(document.createElement("p"), { textContent: `Rebuild Kiutu: ${text}` }),
-  );
-  if (isGM && !done) {
-    const button = Object.assign(document.createElement("button"), { textContent: "Apply" });
-    button.type = "button";
-    button.addEventListener("click", async () => {
-      button.disabled = true;
-      await applyKiutuEntry(store, entry);
-      await message.update({ [`flags.${MODULE_ID}.appliedAt`]: Date.now() });
-    });
-    card.append(button);
-  }
-  html.querySelector(".message-content")?.append(card);
+  appendApplyCard(message, html, {
+    className: "thousands-study thousands-kiutu",
+    prefix: "Rebuild Kiutu",
+    text,
+    done,
+    isGM,
+    onApply: () => applyKiutuEntry(store, entry),
+  });
 }
 
 /** Registers the rule settings, `/study`, `/research`, `/promote`, the macro API, and chat cards. Call on `init`. */

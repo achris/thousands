@@ -14,7 +14,6 @@ import {
   applyStudyOutcome,
   autoAdvanceOnLevelUp,
   evenLevelsCrossed,
-  normalizeKiutuState,
   researchDegree,
   resolveStarOnLevelUp,
   siteTally,
@@ -28,7 +27,7 @@ import {
   type SiteResult,
   type StudentId,
 } from "../rules/index.js";
-import { applyKiutuEntry, kiutuEntryFromOperation, type KiutuStore } from "./kiutu.js";
+import { syncStudyToKiutu, type KiutuStore } from "./kiutu.js";
 
 export type AppliedDegree = DegreeOfSuccess | "skipped" | "starred" | "auto";
 
@@ -389,38 +388,6 @@ export async function applyStudy(
   if (sources.length > 0) await actor.createEmbeddedDocuments("Item", sources);
   const applied = { ...state.flags.applied, [entry.id]: record };
   await actor.setFlag(MODULE_ID, "study", { ...flags, applied });
-  if (kiutuStore) {
-    const isDowntimeSkip =
-      entry.degree === "skipped" &&
-      (entry.activity === "kiutu" ||
-        (entry.activity === "practical-research" &&
-          (entry.site === "bloodsalt" || entry.month !== undefined)));
-    const isBloodsaltResearch =
-      entry.activity === "practical-research" &&
-      entry.site === "bloodsalt" &&
-      record.result !== undefined;
-    if (isDowntimeSkip || isBloodsaltResearch) {
-      const stored = kiutuStore.read();
-      const existingOp = stored.history?.find((r) => r.id === entry.id)?.op;
-      const existingMonth = existingOp && "month" in existingOp ? existingOp.month : undefined;
-      const month = entry.month ?? existingMonth ?? normalizeKiutuState(stored).month;
-      const actorId = actor.id ?? actor.name ?? "unknown";
-      const op = isDowntimeSkip
-        ? ({
-            kind: "downtime-skip",
-            actorId,
-            ...(actor.name ? { actorName: actor.name } : {}),
-            month,
-          } as const)
-        : ({
-            kind: "bloodsalt-research",
-            actorId,
-            ...(actor.name ? { actorName: actor.name } : {}),
-            month,
-            degree: record.result!,
-          } as const);
-      await applyKiutuEntry(kiutuStore, kiutuEntryFromOperation(entry.id, op));
-    }
-  }
+  if (kiutuStore) await syncStudyToKiutu(kiutuStore, actor, entry, record);
   return true;
 }
