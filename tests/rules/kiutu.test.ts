@@ -4,7 +4,10 @@ import {
   KIUTU_MONTHS,
   KIUTU_SKILLS,
   hasNextMonthBonus,
+  isKiutuBonusActive,
   isKiutuSkill,
+  kiutuMonthStatus,
+  monthParticipants,
   normalizeKiutuState,
   planKiutu,
   replayKiutu,
@@ -21,7 +24,7 @@ describe("Rebuild Kiutu rules", () => {
     expect(isKiutuSkill("crafting")).toBe(true);
     expect(isKiutuSkill("society")).toBe(true);
     expect(isKiutuSkill("arcana")).toBe(false);
-    expect(normalizeKiutuState()).toEqual({ month: 1, rp: 0, critsByMonth: {} });
+    expect(normalizeKiutuState()).toEqual({ month: 1, rp: 0, critsByMonth: {}, participation: {} });
   });
 
   it("plans check outcomes across all four degrees of success with spoiler-free summaries", () => {
@@ -40,13 +43,22 @@ describe("Rebuild Kiutu rules", () => {
     ];
 
     for (const [degree, rpAfter, delta, grantsNextMonthBonus, summary] of cases) {
-      const planned = planKiutu(start, { kind: "check", actorId: "a1", month: 1, degree });
+      const planned = planKiutu(start, {
+        kind: "check",
+        actorId: "a1",
+        actorName: "Nia",
+        month: 1,
+        degree,
+      });
       expect(planned.rpBefore).toBe(2);
       expect(planned.rpAfter).toBe(rpAfter);
       expect(planned.delta).toBe(delta);
       expect(planned.grantsNextMonthBonus).toBe(grantsNextMonthBonus);
       expect(planned.nextState.rp).toBe(rpAfter);
       expect(planned.nextState.critsByMonth[1] ?? 0).toBe(grantsNextMonthBonus ? 1 : 0);
+      expect(monthParticipants(planned.nextState, 1)).toEqual([
+        { actorId: "a1", actorName: "Nia", activity: "kiutu" },
+      ]);
       expect(planned.summary).toBe(summary);
       // No countdown or Chapter 2 spoilers in check summaries
       expect(planned.summary).not.toMatch(/month\s+\d|chapter\s+2|survivor|distress|xp/i);
@@ -91,5 +103,114 @@ describe("Rebuild Kiutu rules", () => {
     ]);
     expect(replaced.state.rp).toBe(1);
     expect(hasNextMonthBonus(replaced.state, 1)).toBe(false);
+  });
+
+  it("tracks month progression, Month 3 readiness indicator, and post-Month-3 soft warning without blocking rolls", () => {
+    const m1 = normalizeKiutuState();
+    expect(kiutuMonthStatus(m1)).toEqual({
+      month: 1,
+      windowMonths: 3,
+      isFinalMonth: false,
+      isPastWindow: false,
+      badge: null,
+      warning: null,
+    });
+
+    const m2 = planKiutu(m1, { kind: "next-month" });
+    expect(m2.nextState.month).toBe(2);
+    expect(m2.delta).toBe(0);
+    expect(kiutuMonthStatus(m2.nextState)).toMatchObject({
+      month: 2,
+      isFinalMonth: false,
+      isPastWindow: false,
+      badge: null,
+      warning: null,
+    });
+
+    const m3 = planKiutu(m2.nextState, { kind: "next-month" });
+    expect(m3.nextState.month).toBe(3);
+    expect(kiutuMonthStatus(m3.nextState)).toEqual({
+      month: 3,
+      windowMonths: 3,
+      isFinalMonth: true,
+      isPastWindow: false,
+      badge: "Month 3/3 — Chapter 2 ready",
+      warning: null,
+    });
+
+    const m4 = planKiutu(m3.nextState, { kind: "next-month" });
+    expect(m4.nextState.month).toBe(4);
+    const status4 = kiutuMonthStatus(m4.nextState);
+    expect(status4.isFinalMonth).toBe(false);
+    expect(status4.isPastWindow).toBe(true);
+    expect(status4.badge).toBeNull();
+    expect(status4.warning).toContain("Month 4");
+    expect(status4.warning).toContain("3-month");
+
+    // Additional checks in Month 4+ are still planned cleanly (soft warning only)
+    const m4Check = planKiutu(m4.nextState, {
+      kind: "check",
+      actorId: "a1",
+      actorName: "Nia",
+      month: 4,
+      degree: "success",
+    });
+    expect(m4Check.nextState.rp).toBe(1);
+    expect(monthParticipants(m4Check.nextState)).toEqual([
+      { actorId: "a1", actorName: "Nia", activity: "kiutu" },
+    ]);
+  });
+
+  it("activates +1 bonus only in the month following a Critical Success, opens fresh monthly slots, and recalculates cleanly on reroll", () => {
+    const base = normalizeKiutuState();
+    const afterM1Crit = replayKiutu(base, [
+      { kind: "check", actorId: "a1", actorName: "Nia", month: 1, degree: "criticalSuccess" },
+    ]);
+    // Bonus earned in Month 1 is NOT active during Month 1 itself
+    expect(isKiutuBonusActive(afterM1Crit.state)).toBe(false);
+    expect(hasNextMonthBonus(afterM1Crit.state, 1)).toBe(true);
+    expect(monthParticipants(afterM1Crit.state)).toHaveLength(1);
+
+    // Advancing to Month 2 activates the +1 bonus and opens fresh monthly slots
+    const m2 = replayKiutu(base, [
+      { kind: "check", actorId: "a1", actorName: "Nia", month: 1, degree: "criticalSuccess" },
+      { kind: "next-month" },
+    ]);
+    expect(m2.state.month).toBe(2);
+    expect(isKiutuBonusActive(m2.state)).toBe(true);
+    expect(monthParticipants(m2.state)).toEqual([]);
+    expect(monthParticipants(m2.state, 1)).toHaveLength(1);
+
+    // Advancing to Month 3 with no Month 2 crits clears the active bonus
+    const m3 = replayKiutu(base, [
+      { kind: "check", actorId: "a1", actorName: "Nia", month: 1, degree: "criticalSuccess" },
+      { kind: "next-month" },
+      { kind: "check", actorId: "a1", actorName: "Nia", month: 2, degree: "success" },
+      { kind: "next-month" },
+    ]);
+    expect(m3.state.month).toBe(3);
+    expect(isKiutuBonusActive(m3.state)).toBe(false);
+
+    // Rerolling Month 1 check from criticalSuccess -> success removes Month 2 bonus
+    const lostCrit = replayKiutu(base, [
+      { kind: "check", actorId: "a1", actorName: "Nia", month: 1, degree: "success" },
+      { kind: "next-month" },
+    ]);
+    expect(isKiutuBonusActive(lostCrit.state)).toBe(false);
+
+    // Rerolling Month 1 check from failure -> criticalSuccess grants Month 2 bonus
+    const gainedCrit = replayKiutu(base, [
+      { kind: "check", actorId: "a1", actorName: "Nia", month: 1, degree: "criticalSuccess" },
+      { kind: "next-month" },
+    ]);
+    expect(isKiutuBonusActive(gainedCrit.state)).toBe(true);
+
+    // If two actors crit in Month 1 and one rerolls to failure, Month 2 still keeps the bonus
+    const stillHasCrit = replayKiutu(base, [
+      { kind: "check", actorId: "a1", month: 1, degree: "failure" },
+      { kind: "check", actorId: "a2", month: 1, degree: "criticalSuccess" },
+      { kind: "next-month" },
+    ]);
+    expect(isKiutuBonusActive(stillHasCrit.state)).toBe(true);
   });
 });

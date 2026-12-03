@@ -5,16 +5,24 @@ import {
   BRANCHES,
   CRAM_FLAT_DC,
   KIUTU_DC,
+  KIUTU_MONTHS,
   KIUTU_SKILLS,
   RANK_LABELS,
   RESEARCH_SITES,
   RESEARCH_SITE_IDS,
+  hasNextMonthBonus,
+  isKiutuBonusActive,
   isRank,
   isResearchSiteId,
+  kiutuMonthStatus,
+  monthParticipants,
+  normalizeKiutuState,
   researchDc,
   resolveStarOnLevelUp,
   type BranchKind,
   type DegreeOfSuccess,
+  type KiutuParticipationActivity,
+  type KiutuState,
 } from "../rules/index.js";
 import {
   applyStudy,
@@ -127,6 +135,50 @@ export const worldKiutuStore: KiutuStore = {
   },
   write: (state) => game.settings.set(MODULE_ID, KIUTU_STATE_KEY, state),
 };
+
+const KIUTU_ACTIVITY_LABELS: Record<KiutuParticipationActivity, string> = {
+  kiutu: "Rebuild Kiutu",
+  "bloodsalt-research": "Bloodsalt Research",
+  "downtime-skip": "Downtime Skip",
+};
+
+/** Renders the GM-only Bloodsalt/Kiutu status section inside the `/research` dialog. */
+export function renderKiutuStatus(rawState?: Partial<KiutuState>): string {
+  const esc = (s: string) => foundry.utils.escapeHTML(s);
+  const state = normalizeKiutuState(rawState);
+  const status = kiutuMonthStatus(state);
+  const monthLabel =
+    status.month <= KIUTU_MONTHS
+      ? `Month ${status.month}/${KIUTU_MONTHS}`
+      : `Month ${status.month}`;
+  const bonusActive = isKiutuBonusActive(state);
+  const bonusEarnedNext = hasNextMonthBonus(state);
+  const bonusText = bonusActive
+    ? `Active (from Month ${state.month - 1} Critical Success)`
+    : bonusEarnedNext
+      ? `Inactive (earned for Month ${state.month + 1})`
+      : "Inactive";
+  const participants = monthParticipants(state);
+  const participantsText =
+    participants.length > 0
+      ? participants
+          .map(
+            (p) => `${esc(p.actorName ?? p.actorId)} (${esc(KIUTU_ACTIVITY_LABELS[p.activity])})`,
+          )
+          .join(", ")
+      : "None";
+  return [
+    `<section class="thousands-kiutu-status">`,
+    `<p><strong>Bloodsalt / Rebuild Kiutu (GM)</strong> — ${esc(monthLabel)} · Restoration Points (RP): ${state.rp}</p>`,
+    ...(status.badge
+      ? [`<p class="thousands-kiutu-badge"><strong>${esc(status.badge)}</strong></p>`]
+      : []),
+    ...(status.warning ? [`<p class="thousands-kiutu-warning">${esc(status.warning)}</p>`] : []),
+    `<p>+1 circumstance bonus: ${esc(bonusText)}</p>`,
+    `<p>Participated this month: ${participantsText}</p>`,
+    `</section>`,
+  ].join("");
+}
 
 const previousLevels = new WeakMap<object, number>();
 const lastFatigueRolls = new WeakMap<object, { flagsKey: string; worldTime: number | undefined }>();
@@ -291,10 +343,12 @@ const foundryUi: StudyUi & ResearchUi & PromoteUi = {
       `<option value="practical-research"${initialActivity === "practical-research" ? " selected" : ""}>Practical Research</option>`,
       `<option value="kiutu"${initialActivity === "kiutu" ? " selected" : ""}>Rebuild Kiutu</option>`,
     ];
+    const kiutuStatusHtml = renderKiutuStatus(options?.kiutuState ?? worldKiutuStore.read());
     const val = (b: PickButton, name: string) => b.form.elements.namedItem(name)?.value ?? "";
     const result = await foundry.applications.api.DialogV2.wait({
       window: { title: "Practical Research" },
       content: [
+        kiutuStatusHtml,
         `<label>Activity <select name="activity">${activityOpts.join("")}</select></label>`,
         `<label>Character <select name="actor">${actorOpts.join("")}</select></label>`,
         `<label class="thousands-research-only"${hideResearch}>Site <select name="site">${siteOpts.join("")}</select></label>`,
@@ -367,6 +421,14 @@ const foundryUi: StudyUi & ResearchUi & PromoteUi = {
             const note = val(b, "note").trim() || undefined;
             return { activity, actor, kind, site, telepathy, skill, dc, outcome, note };
           },
+        },
+        {
+          action: "next-month",
+          label: "Next Month",
+          callback: (): ResearchPick => ({
+            actor: actors[0]!,
+            kiutuAction: { kind: "next-month" },
+          }),
         },
       ],
       rejectClose: false,
@@ -474,9 +536,9 @@ const foundryUi: StudyUi & ResearchUi & PromoteUi = {
       flags: { [MODULE_ID]: { research: data } },
     });
   },
-  circumstance: (label, value) =>
+  circumstance: (label, value, slug = "research-site") =>
     new game.pf2e!.Modifier!({
-      slug: "research-site",
+      slug,
       label,
       modifier: value,
       type: "circumstance",

@@ -13,22 +13,43 @@ export const KIUTU_MONTHS = 3;
 export const isKiutuSkill = (value: unknown): value is KiutuSkill =>
   typeof value === "string" && (KIUTU_SKILLS as readonly string[]).includes(value);
 
+/** Activity types that consume a character's shared Bloodsalt monthly downtime slot. */
+export type KiutuParticipationActivity = "kiutu" | "bloodsalt-research" | "downtime-skip";
+
+export interface KiutuParticipant {
+  actorId: string;
+  actorName?: string;
+  activity: KiutuParticipationActivity;
+}
+
+const PARTICIPATION_ACTIVITIES = new Set<KiutuParticipationActivity>([
+  "kiutu",
+  "bloodsalt-research",
+  "downtime-skip",
+]);
+
 /** Party-wide Bloodsalt/Kiutu tracker state (Book 3 pp. 23, 25–26). */
 export interface KiutuState {
   month: number;
   rp: number;
   /** Number of Rebuild Kiutu critical successes recorded per month. */
   critsByMonth: Record<number, number>;
+  /** Per-month actor participation keyed by month number, then actor ID. */
+  participation: Record<number, Record<string, KiutuParticipant>>;
 }
 
 /** Mutating operations replayed chronologically from base state. */
-export type KiutuOperation = {
-  kind: "check";
-  actorId: string;
-  actorName?: string;
-  month: number;
-  degree: DegreeOfSuccess;
-};
+export type KiutuOperation =
+  | {
+      kind: "check";
+      actorId: string;
+      actorName?: string;
+      month: number;
+      degree: DegreeOfSuccess;
+    }
+  | {
+      kind: "next-month";
+    };
 
 export interface KiutuPlan {
   nextState: KiutuState;
@@ -37,6 +58,15 @@ export interface KiutuPlan {
   delta: number;
   grantsNextMonthBonus: boolean;
   summary: string;
+}
+
+export interface KiutuMonthStatus {
+  month: number;
+  windowMonths: number;
+  isFinalMonth: boolean;
+  isPastWindow: boolean;
+  badge: string | null;
+  warning: string | null;
 }
 
 export function normalizeKiutuState(raw?: Partial<KiutuState>): KiutuState {
@@ -55,7 +85,27 @@ export function normalizeKiutuState(raw?: Partial<KiutuState>): KiutuState {
       }
     }
   }
-  return { month, rp, critsByMonth };
+  const participation: Record<number, Record<string, KiutuParticipant>> = {};
+  if (raw?.participation && typeof raw.participation === "object") {
+    for (const [monthKey, entries] of Object.entries(raw.participation)) {
+      const m = Number(monthKey);
+      if (!Number.isInteger(m) || m < 1 || !entries || typeof entries !== "object") continue;
+      const bucket: Record<string, KiutuParticipant> = {};
+      for (const [actorId, entry] of Object.entries(entries)) {
+        if (!actorId || !entry || typeof entry !== "object") continue;
+        if (!PARTICIPATION_ACTIVITIES.has(entry.activity)) continue;
+        bucket[actorId] = {
+          actorId,
+          ...(typeof entry.actorName === "string" && entry.actorName
+            ? { actorName: entry.actorName }
+            : {}),
+          activity: entry.activity,
+        };
+      }
+      if (Object.keys(bucket).length > 0) participation[m] = bucket;
+    }
+  }
+  return { month, rp, critsByMonth, participation };
 }
 
 const CHECK_RP_DELTA: Record<DegreeOfSuccess, number> = {
@@ -67,6 +117,24 @@ const CHECK_RP_DELTA: Record<DegreeOfSuccess, number> = {
 
 export function planKiutu(rawState: Partial<KiutuState>, op: KiutuOperation): KiutuPlan {
   const state = normalizeKiutuState(rawState);
+  if (op.kind === "next-month") {
+    const nextMonth = state.month + 1;
+    const nextState: KiutuState = { ...state, month: nextMonth };
+    const bonusActive = isKiutuBonusActive(nextState);
+    const baseLabel =
+      nextMonth <= KIUTU_MONTHS
+        ? `Advanced to Month ${nextMonth}/${KIUTU_MONTHS}`
+        : `Advanced to Month ${nextMonth} (past the ${KIUTU_MONTHS}-month Bloodsalt downtime window)`;
+    const bonusNote = bonusActive ? "; +1 circumstance bonus active for Rebuild Kiutu checks" : "";
+    return {
+      nextState,
+      rpBefore: state.rp,
+      rpAfter: state.rp,
+      delta: 0,
+      grantsNextMonthBonus: false,
+      summary: `${baseLabel}${bonusNote}.`,
+    };
+  }
   const rpBefore = state.rp;
   const rawDelta = CHECK_RP_DELTA[op.degree];
   const rpAfter = Math.max(0, rpBefore + rawDelta);
@@ -76,7 +144,18 @@ export function planKiutu(rawState: Partial<KiutuState>, op: KiutuOperation): Ki
   if (grantsNextMonthBonus) {
     critsByMonth[op.month] = (critsByMonth[op.month] ?? 0) + 1;
   }
-  const nextState: KiutuState = { ...state, rp: rpAfter, critsByMonth };
+  const participation: Record<number, Record<string, KiutuParticipant>> = {
+    ...state.participation,
+    [op.month]: {
+      ...state.participation[op.month],
+      [op.actorId]: {
+        actorId: op.actorId,
+        ...(op.actorName ? { actorName: op.actorName } : {}),
+        activity: "kiutu",
+      },
+    },
+  };
+  const nextState: KiutuState = { ...state, rp: rpAfter, critsByMonth, participation };
   const summary = formatCheckSummary(op.degree, rpBefore, rpAfter);
   return { nextState, rpBefore, rpAfter, delta, grantsNextMonthBonus, summary };
 }
@@ -102,6 +181,40 @@ export function hasNextMonthBonus(rawState: Partial<KiutuState>, month?: number)
   const state = normalizeKiutuState(rawState);
   const target = month ?? state.month;
   return (state.critsByMonth[target] ?? 0) > 0;
+}
+
+/** True when the +1 circumstance bonus from a previous-month Critical Success is active in `month` (defaulting to current month). */
+export function isKiutuBonusActive(rawState: Partial<KiutuState>, month?: number): boolean {
+  const state = normalizeKiutuState(rawState);
+  const target = month ?? state.month;
+  return target > 1 && (state.critsByMonth[target - 1] ?? 0) > 0;
+}
+
+/** Derives the Bloodsalt downtime month badge and post-Month-3 soft warning for GM status displays. */
+export function kiutuMonthStatus(rawState: Partial<KiutuState>): KiutuMonthStatus {
+  const { month } = normalizeKiutuState(rawState);
+  const isFinalMonth = month === KIUTU_MONTHS;
+  const isPastWindow = month > KIUTU_MONTHS;
+  return {
+    month,
+    windowMonths: KIUTU_MONTHS,
+    isFinalMonth,
+    isPastWindow,
+    badge: isFinalMonth ? `Month ${KIUTU_MONTHS}/${KIUTU_MONTHS} — Chapter 2 ready` : null,
+    warning: isPastWindow
+      ? `Month ${month} exceeds the ${KIUTU_MONTHS}-month Bloodsalt downtime window; additional rolls are still allowed.`
+      : null,
+  };
+}
+
+/** Actors who have already participated in `month` (defaulting to the current month). */
+export function monthParticipants(
+  rawState: Partial<KiutuState>,
+  month?: number,
+): KiutuParticipant[] {
+  const state = normalizeKiutuState(rawState);
+  const target = month ?? state.month;
+  return Object.values(state.participation[target] ?? {});
 }
 
 /** Replays Rebuild Kiutu operations chronologically from `base` so rerolls cleanly replace earlier results. */
