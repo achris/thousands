@@ -4,6 +4,8 @@ import {
   AUTO_ADVANCE_MAX_CAP,
   BRANCHES,
   CRAM_FLAT_DC,
+  KIUTU_DC,
+  KIUTU_SKILLS,
   RANK_LABELS,
   RESEARCH_SITES,
   RESEARCH_SITE_IDS,
@@ -23,6 +25,14 @@ import {
 } from "./academia.js";
 import { describeEntry, entryFromMessage, type MessageLike } from "./chat.js";
 import {
+  applyKiutuEntry,
+  describeKiutuEntry,
+  kiutuEntryFromMessage,
+  kiutuSkillChoices,
+  type KiutuStore,
+  type StoredKiutuState,
+} from "./kiutu.js";
+import {
   PROMOTABLE_RANKS,
   applyPromote,
   defaultPromoteRank,
@@ -39,6 +49,7 @@ import {
   startResearch,
   startStudy,
   type CheckChoice,
+  type ResearchActivity,
   type ResearchPick,
   type ResearchUi,
   type StudyActor,
@@ -82,6 +93,7 @@ declare const game: {
   settings: {
     register(scope: string, key: string, config: object): void;
     get(scope: string, key: string): unknown;
+    set(scope: string, key: string, value: unknown): Promise<unknown>;
   };
   modules: { get(id: string): { api?: unknown } | undefined };
 };
@@ -96,7 +108,7 @@ declare const foundry: {
     sidebar?: {
       tabs?: {
         ChatLog?: {
-          CHAT_COMMANDS?: Record<string, { rgx: RegExp; fn: () => boolean }>;
+          CHAT_COMMANDS?: Record<string, { rgx: RegExp; fn: (...args: unknown[]) => boolean }>;
         };
       };
     };
@@ -104,8 +116,18 @@ declare const foundry: {
 };
 
 const STUDY_COMMAND = /^\s*\/study\s*$/i;
-const RESEARCH_COMMAND = /^\s*\/research\s*$/i;
+const RESEARCH_COMMAND = /^\s*\/research(?:\s+(kiutu))?\s*$/i;
 const PROMOTE_COMMAND = /^\s*\/promote\s*$/i;
+export const KIUTU_STATE_KEY = "kiutuState";
+
+export const worldKiutuStore: KiutuStore = {
+  read: () => {
+    const raw = game.settings.get(MODULE_ID, KIUTU_STATE_KEY);
+    return raw && typeof raw === "object" ? (raw as StoredKiutuState) : {};
+  },
+  write: (state) => game.settings.set(MODULE_ID, KIUTU_STATE_KEY, state),
+};
+
 const previousLevels = new WeakMap<object, number>();
 const lastFatigueRolls = new WeakMap<object, { flagsKey: string; worldTime: number | undefined }>();
 const DEGREE_LABELS: Record<DegreeOfSuccess, string> = {
@@ -120,8 +142,12 @@ function runStudyCommand(): false {
   return false;
 }
 
-function runResearchCommand(): false {
-  void research();
+function runResearchCommand(...args: unknown[]): false {
+  const raw = args.find((a): a is string => typeof a === "string") ?? "";
+  const plain = raw.trim().replace(/^<p>|<\/p>$/gi, "");
+  const match = RESEARCH_COMMAND.exec(plain);
+  const initialActivity: ResearchActivity | undefined = match?.[1] ? "kiutu" : undefined;
+  void research(undefined, initialActivity ? { activity: initialActivity } : undefined);
   return false;
 }
 
@@ -191,8 +217,9 @@ const foundryUi: StudyUi & ResearchUi & PromoteUi = {
     const answer = result as { activity: StudyActivity; choice?: CheckChoice } | null;
     return answer?.choice ? { activity: answer.activity, choice: answer.choice } : null;
   },
-  async pickResearch(actors) {
+  async pickResearch(actors, options) {
     const esc = (s: string) => foundry.utils.escapeHTML(s);
+    const initialActivity: ResearchActivity = options?.initialActivity ?? "practical-research";
     const actorOpts = actors.map((a, i) => `<option value="${i}">${esc(a.name)}</option>`);
     const state = readState(actors[0]!);
     const kindOpts = (["primary", "secondary"] as const)
@@ -209,8 +236,27 @@ const foundryUi: StudyUi & ResearchUi & PromoteUi = {
         return `<option value="${id}">${esc(`${label} (${source}; ${duration})`)}</option>`;
       }),
     ];
-    /** Skill options and standard DC for the character, branch, and site now selected. */
-    const choicesFor = (actor: StudyActor, kind: string, siteId: string) => {
+    /** Skill options and standard DC for the activity, character, branch, and site now selected. */
+    const choicesFor = (
+      activity: ResearchActivity,
+      actor: StudyActor,
+      kind: string,
+      siteId: string,
+    ) => {
+      if (activity === "kiutu") {
+        const actorSkills = kiutuSkillChoices(actor);
+        const bySlug = new Map(actorSkills.map((s) => [s.slug, s.label]));
+        const options = KIUTU_SKILLS.map(
+          (slug) =>
+            [slug, bySlug.get(slug) ?? `${slug.charAt(0).toUpperCase()}${slug.slice(1)}`] as const,
+        );
+        return {
+          skills: options
+            .map(([slug, label]) => `<option value="${esc(slug)}">${esc(label)}</option>`)
+            .join(""),
+          dc: KIUTU_DC,
+        };
+      }
       const { branches } = readState(actor);
       const branch =
         branches[kind === "secondary" ? "secondary" : "primary"] ??
@@ -233,50 +279,67 @@ const foundryUi: StudyUi & ResearchUi & PromoteUi = {
         dc: researchDc(branch?.level ?? 0, site),
       };
     };
-    const initial = choicesFor(actors[0]!, "primary", "");
+    const initial = choicesFor(initialActivity, actors[0]!, "primary", "");
     const outcomeOpts = [
       `<option value="">Roll check</option>`,
       ...(Object.entries(DEGREE_LABELS) as [DegreeOfSuccess, string][]).map(
-        ([deg, label]) => `<option value="${deg}">${label}</option>`,
+        ([deg, label]) => `<option value="${deg}">${esc(label)}</option>`,
       ),
+    ];
+    const hideResearch = initialActivity === "kiutu" ? ' style="display: none"' : "";
+    const activityOpts = [
+      `<option value="practical-research"${initialActivity === "practical-research" ? " selected" : ""}>Practical Research</option>`,
+      `<option value="kiutu"${initialActivity === "kiutu" ? " selected" : ""}>Rebuild Kiutu</option>`,
     ];
     const val = (b: PickButton, name: string) => b.form.elements.namedItem(name)?.value ?? "";
     const result = await foundry.applications.api.DialogV2.wait({
       window: { title: "Practical Research" },
       content: [
+        `<label>Activity <select name="activity">${activityOpts.join("")}</select></label>`,
         `<label>Character <select name="actor">${actorOpts.join("")}</select></label>`,
-        `<label>Site <select name="site">${siteOpts.join("")}</select></label>`,
+        `<label class="thousands-research-only"${hideResearch}>Site <select name="site">${siteOpts.join("")}</select></label>`,
         `<label class="thousands-telepathy" style="display: none"><input type="checkbox" name="telepathy"> Has Telepathy</label>`,
-        `<label>Branch <select name="kind">${kindOpts.join("")}</select></label>`,
+        `<label class="thousands-research-only"${hideResearch}>Branch <select name="kind">${kindOpts.join("")}</select></label>`,
         `<label>Skill <select name="skill">${initial.skills}</select></label>`,
         `<label>DC <input type="number" name="dc" value="${initial.dc}" min="1"></label>`,
-        `<label>Outcome <select name="outcome">${outcomeOpts.join("")}</select></label>`,
-        `<label>Reward note <input type="text" name="note"></label>`,
+        `<label class="thousands-research-only"${hideResearch}>Outcome <select name="outcome">${outcomeOpts.join("")}</select></label>`,
+        `<label class="thousands-research-only"${hideResearch}>Reward note <input type="text" name="note"></label>`,
       ].join(""),
       render: (_event: unknown, dialog: { element?: HTMLElement }) => {
         const find = <T extends Element>(selector: string) =>
           dialog?.element?.querySelector<T>(selector);
+        const activityEl = find<HTMLSelectElement>('select[name="activity"]');
         const actorEl = find<HTMLSelectElement>('select[name="actor"]');
         const siteEl = find<HTMLSelectElement>('select[name="site"]');
         const kindEl = find<HTMLSelectElement>('select[name="kind"]');
         const skillEl = find<HTMLSelectElement>('select[name="skill"]');
         const dcEl = find<HTMLInputElement>('input[name="dc"]');
         const telepathyEl = find<HTMLElement>(".thousands-telepathy");
+        const researchOnlyEls = dialog?.element
+          ? [...dialog.element.querySelectorAll<HTMLElement>(".thousands-research-only")]
+          : [];
         if (!actorEl || !siteEl || !kindEl || !skillEl || !dcEl || !telepathyEl) return;
         // A DC the GM typed is kept through later selection changes.
         let typedDc = false;
         dcEl.addEventListener("input", () => (typedDc = true));
         const sync = () => {
+          const activity: ResearchActivity =
+            activityEl?.value === "kiutu" ? "kiutu" : "practical-research";
           const actor = actors[Number(actorEl.value)] ?? actors[0]!;
-          const next = choicesFor(actor, kindEl.value, siteEl.value);
+          const next = choicesFor(activity, actor, kindEl.value, siteEl.value);
           const skill = skillEl.value;
           skillEl.innerHTML = next.skills;
           if ([...skillEl.options].some((o) => o.value === skill)) skillEl.value = skill;
           if (!typedDc) dcEl.value = String(next.dc);
-          const site = isResearchSiteId(siteEl.value) ? RESEARCH_SITES[siteEl.value] : undefined;
+          const isKiutu = activity === "kiutu";
+          for (const el of researchOnlyEls) el.style.display = isKiutu ? "none" : "";
+          const site =
+            !isKiutu && isResearchSiteId(siteEl.value) ? RESEARCH_SITES[siteEl.value] : undefined;
           telepathyEl.style.display = site?.needsTelepathy ? "" : "none";
         };
-        for (const el of [actorEl, siteEl, kindEl]) el.addEventListener("change", sync);
+        for (const el of [activityEl, actorEl, siteEl, kindEl]) {
+          el?.addEventListener("change", sync);
+        }
       },
       buttons: [
         {
@@ -284,16 +347,25 @@ const foundryUi: StudyUi & ResearchUi & PromoteUi = {
           label: "Practical Research",
           callback: (_event: unknown, b: PickButton): ResearchPick | null => {
             const actor = actors[Number(val(b, "actor"))];
+            if (!actor) return null;
+            const rawActivity = val(b, "activity");
+            const activity: ResearchActivity =
+              rawActivity === "kiutu" || rawActivity === "practical-research"
+                ? rawActivity
+                : initialActivity;
+            const skill = val(b, "skill") || undefined;
+            const dc = Number(val(b, "dc")) || undefined;
+            if (activity === "kiutu") {
+              return { activity, actor, skill, dc };
+            }
             const kind = val(b, "kind") as BranchKind;
-            if (!actor || (kind !== "primary" && kind !== "secondary")) return null;
+            if (kind !== "primary" && kind !== "secondary") return null;
             const rawSite = val(b, "site");
             const site = isResearchSiteId(rawSite) ? rawSite : undefined;
             const telepathy = !!b.form.elements.namedItem("telepathy")?.checked;
-            const skill = val(b, "skill") || undefined;
-            const dc = Number(val(b, "dc")) || undefined;
             const outcome = (val(b, "outcome") || undefined) as DegreeOfSuccess | undefined;
             const note = val(b, "note").trim() || undefined;
-            return { actor, kind, site, telepathy, skill, dc, outcome, note };
+            return { activity, actor, kind, site, telepathy, skill, dc, outcome, note };
           },
         },
       ],
@@ -421,8 +493,11 @@ export async function study(actor?: StudyActor | null): Promise<void> {
   await startStudy(target, foundryUi);
 }
 
-/** Starts Practical Research (GM only) for the given actor, selected token, or world characters. */
-export async function research(actor?: StudyActor | null): Promise<void> {
+/** Starts Practical Research or Rebuild Kiutu (GM only) for the given actor, selected token, or world characters. */
+export async function research(
+  actor?: StudyActor | null,
+  options?: { activity?: ResearchActivity } | ResearchActivity,
+): Promise<void> {
   if (!game.user.isGM) {
     return ui.notifications.warn("Only the GM can record Practical Research.");
   }
@@ -438,7 +513,11 @@ export async function research(actor?: StudyActor | null): Promise<void> {
   if (candidates.length === 0) {
     return ui.notifications.warn("Select a token or assign a character for Practical Research.");
   }
-  await startResearch(candidates, foundryUi);
+  const initialActivity = typeof options === "string" ? options : options?.activity;
+  await startResearch(candidates, foundryUi, {
+    ...(initialActivity ? { initialActivity } : {}),
+    kiutuStore: worldKiutuStore,
+  });
 }
 
 const isCharacter = (a?: PromoteActor | null): a is PromoteActor =>
@@ -620,11 +699,46 @@ export function renderPromoteCard(message: MessageLike, html: HTMLElement, isGM:
   html.querySelector(".message-content")?.append(card);
 }
 
+/** Adds the spoiler-free Rebuild Kiutu result, and for the GM an Apply button, to a rendered chat message. */
+export function renderKiutuCard(
+  message: MessageLike,
+  html: HTMLElement,
+  isGM: boolean,
+  store: KiutuStore = worldKiutuStore,
+): void {
+  const entry = kiutuEntryFromMessage(message);
+  if (!entry) return;
+  const { text, done } = describeKiutuEntry(store.read(), entry);
+  const card = document.createElement("div");
+  card.className = "thousands-study thousands-kiutu";
+  card.append(
+    Object.assign(document.createElement("p"), { textContent: `Rebuild Kiutu: ${text}` }),
+  );
+  if (isGM && !done) {
+    const button = Object.assign(document.createElement("button"), { textContent: "Apply" });
+    button.type = "button";
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      await applyKiutuEntry(store, entry);
+      await message.update({ [`flags.${MODULE_ID}.appliedAt`]: Date.now() });
+    });
+    card.append(button);
+  }
+  html.querySelector(".message-content")?.append(card);
+}
+
 /** Registers the rule settings, `/study`, `/research`, `/promote`, the macro API, and chat cards. Call on `init`. */
 export function registerStudy(): void {
   for (const [key, setting] of Object.entries(STUDY_SETTINGS)) {
     game.settings.register(MODULE_ID, key, { ...setting, scope: "world", config: true });
   }
+  game.settings.register(MODULE_ID, KIUTU_STATE_KEY, {
+    name: "Rebuild Kiutu State",
+    scope: "world",
+    config: false,
+    type: Object,
+    default: {},
+  });
   const module = game.modules.get(MODULE_ID);
   if (module) {
     module.api = {
@@ -638,20 +752,24 @@ export function registerStudy(): void {
     const commands = foundry.applications?.sidebar?.tabs?.ChatLog?.CHAT_COMMANDS;
     if (commands) {
       commands.study = { rgx: STUDY_COMMAND, fn: runStudyCommand };
-      commands.research = { rgx: RESEARCH_COMMAND, fn: runResearchCommand };
+      commands.research = {
+        rgx: RESEARCH_COMMAND,
+        fn: (...args: unknown[]) => runResearchCommand(...args),
+      };
       commands.promote = { rgx: PROMOTE_COMMAND, fn: runPromoteCommand };
     }
   }
   Hooks.on("chatMessage", (_log: unknown, text: string) => {
     const plain = text.trim().replace(/^<p>|<\/p>$/gi, "");
     if (STUDY_COMMAND.test(plain)) return runStudyCommand();
-    if (RESEARCH_COMMAND.test(plain)) return runResearchCommand();
+    if (RESEARCH_COMMAND.test(plain)) return runResearchCommand(plain);
     if (PROMOTE_COMMAND.test(plain)) return runPromoteCommand();
     return true;
   });
   Hooks.on("renderChatMessageHTML", (message: MessageLike, html: HTMLElement) => {
     renderStudyCard(message, html, game.user.isGM);
     renderPromoteCard(message, html, game.user.isGM);
+    renderKiutuCard(message, html, game.user.isGM);
   });
   Hooks.on("preUpdateActor", (actor: StudyActor) => {
     previousLevels.set(actor, actor.level);

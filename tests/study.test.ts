@@ -232,7 +232,7 @@ describe("starting Study", () => {
     });
     vi.stubGlobal("Hooks", { on: vi.fn() });
     registerStudy();
-    expect(register).toHaveBeenCalledTimes(5);
+    expect(register).toHaveBeenCalledTimes(6);
     for (const key of ["cramStrict", "skipAppliesToCram"]) {
       expect(register).toHaveBeenCalledWith(
         "thousands",
@@ -257,6 +257,11 @@ describe("starting Study", () => {
         default: 10,
         range: { min: 10, max: 11, step: 1 },
       }),
+    );
+    expect(register).toHaveBeenCalledWith(
+      "thousands",
+      "kiutuState",
+      expect.objectContaining({ scope: "world", config: false, type: Object, default: {} }),
     );
   });
 
@@ -1114,7 +1119,7 @@ describe("Practical Research", () => {
     for (const rank of ["initiate", "attendant"] as const) {
       const ui = makeResearchUi({ kind: "primary", outcome: "success" });
       await startResearch(makeActor(2, 1, rank), ui);
-      expect(ui.pickResearch).not.toHaveBeenCalled();
+      expect(ui.posted).toHaveLength(0);
       expect(ui.warn).toHaveBeenCalledWith(
         `Tester must hold Conversant or Lore-Speaker rank for Practical Research (current rank: ${rank}).`,
       );
