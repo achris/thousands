@@ -68,7 +68,12 @@ export function kiutuSkillChoices(actor: StudyActor): StatisticLike[] {
 }
 
 function kiutuOpKey(op: KiutuOperation): string {
-  return `${op.kind}:${op.actorId}:${op.month}:${op.degree}`;
+  switch (op.kind) {
+    case "check":
+      return `check:${op.actorId}:${op.month}:${op.degree}`;
+    case "next-month":
+      return "next-month";
+  }
 }
 
 /** Extracts a Rebuild Kiutu entry from a PF2e roll message or module flag. */
@@ -132,4 +137,11 @@ export async function applyKiutuEntry(store: KiutuStore, entry: KiutuEntry): Pro
   }));
   await store.write({ ...replayed.state, base, history });
   return true;
+}
+
+/** Advances the Bloodsalt/Kiutu downtime month via deterministic history replay. */
+export async function advanceKiutuMonth(store: KiutuStore, id: string): Promise<KiutuState> {
+  const op: KiutuOperation = { kind: "next-month" };
+  await applyKiutuEntry(store, { id, key: kiutuOpKey(op), op });
+  return normalizeKiutuState(store.read());
 }

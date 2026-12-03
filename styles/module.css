@@ -31,3 +31,23 @@
   font-style: italic;
   opacity: 0.85;
 }
+
+.thousands-kiutu-status {
+  margin-bottom: 0.5rem;
+  padding: 0.4rem 0.6rem;
+  border: 1px solid rgba(128, 128, 128, 0.35);
+  border-radius: 4px;
+  font-size: 0.9em;
+}
+
+.thousands-kiutu-status p {
+  margin: 0.15rem 0;
+}
+
+.thousands-kiutu-badge {
+  color: #6b4e9b;
+}
+
+.thousands-kiutu-warning {
+  color: #a65c00;
+}

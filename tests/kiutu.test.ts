@@ -1,7 +1,18 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { hasNextMonthBonus, type DegreeOfSuccess } from "../src/rules/index.js";
+import {
+  hasNextMonthBonus,
+  isKiutuBonusActive,
+  monthParticipants,
+  type DegreeOfSuccess,
+} from "../src/rules/index.js";
 import type { MessageLike } from "../src/study/chat.js";
-import { KIUTU_STATE_KEY, registerStudy, renderKiutuCard, research } from "../src/study/foundry.js";
+import {
+  KIUTU_STATE_KEY,
+  registerStudy,
+  renderKiutuCard,
+  renderKiutuStatus,
+  research,
+} from "../src/study/foundry.js";
 import {
   startResearch,
   type ResearchPick,
@@ -9,6 +20,7 @@ import {
   type StudyActor,
 } from "../src/study/roll.js";
 import {
+  advanceKiutuMonth,
   applyKiutuEntry,
   describeKiutuEntry,
   kiutuEntryFromMessage,
@@ -46,10 +58,13 @@ function makePc(id = "pc-1", name = "Initiate PC") {
   return { actor };
 }
 
-function makeResearchUi(pick: (Omit<ResearchPick, "actor"> & { actor?: StudyActor }) | null) {
+function makeResearchUi(
+  pick: (Omit<ResearchPick, "actor"> & { actor?: StudyActor }) | null,
+  id = "kiutu-1",
+) {
   const ui = {
     warn: vi.fn<(text: string) => void>(),
-    newId: () => "kiutu-1",
+    newId: () => id,
     circumstance: (label: string, value: number) => ({ label, value }),
     postSkip: vi.fn(async () => undefined),
     postResearch: vi.fn(async () => undefined),
@@ -145,7 +160,7 @@ describe("Rebuild Kiutu workflow & store", () => {
     expect(await applyKiutuEntry(store, firstEntry)).toBe(true);
     expect(store.current().rp).toBe(1);
     expect(hasNextMonthBonus(store.current(), 1)).toBe(true);
-    expect(store.current().base).toEqual({ month: 1, rp: 0, critsByMonth: {} });
+    expect(store.current().base).toEqual({ month: 1, rp: 0, critsByMonth: {}, participation: {} });
     expect(store.current().history).toHaveLength(1);
     expect(describeKiutuEntry(store.read(), firstEntry)).toEqual({
       text: "applied (Restoration Points 0 → 1 (+1); +1 circumstance bonus to Rebuild Kiutu checks next month).",
@@ -192,7 +207,10 @@ describe("Rebuild Kiutu workflow & store", () => {
     await startResearch(actor, ui, { initialActivity: "kiutu", kiutuStore: store });
 
     expect(ui.warn).not.toHaveBeenCalled();
-    expect(ui.pickResearch).toHaveBeenCalledWith([actor], { initialActivity: "kiutu" });
+    expect(ui.pickResearch).toHaveBeenCalledWith([actor], {
+      initialActivity: "kiutu",
+      kiutuState: { month: 2, rp: 1, critsByMonth: {}, participation: {} },
+    });
     expect(actor.skills.crafting!.roll).toHaveBeenCalledWith({
       dc: 24,
       label: "Rebuild Kiutu (Crafting)",
@@ -217,6 +235,102 @@ describe("Rebuild Kiutu workflow & store", () => {
     expect(badSkillUi.warn).toHaveBeenCalledWith(
       "Choose Athletics, Crafting, or Society for Rebuild Kiutu.",
     );
+  });
+
+  it("attaches +1 circumstance modifier only when previous month had a Critical Success, recalculates on reroll, and soft-warns past Month 3 without blocking rolls", async () => {
+    const { actor } = makePc("pc-1", "Nia");
+    const store = makeStore();
+
+    // Month 1: no active bonus yet; roll omits modifiers
+    await startResearch(actor, makeResearchUi({ activity: "kiutu", skill: "athletics" }, "k-m1"), {
+      kiutuStore: store,
+    });
+    expect(actor.skills.athletics!.roll).toHaveBeenLastCalledWith({
+      dc: 24,
+      label: "Rebuild Kiutu (Athletics)",
+      traits: ["downtime"],
+      extraRollOptions: [kiutuOption("k-m1", 1, "pc-1"), "downtime"],
+    });
+
+    // Apply Month 1 Critical Success
+    const m1Opt = kiutuOption("k-m1", 1, "pc-1");
+    await applyKiutuEntry(
+      store,
+      kiutuEntryFromMessage(makeRollMessage([m1Opt, "downtime"], "criticalSuccess", actor))!,
+    );
+    expect(monthParticipants(store.current())).toHaveLength(1);
+    expect(isKiutuBonusActive(store.current())).toBe(false);
+
+    // Advance to Month 2 via Next Month dialog action -> activates +1 bonus & opens fresh monthly slots
+    const nextTo2Ui = makeResearchUi({ kiutuAction: { kind: "next-month" } }, "nm-2");
+    await startResearch(actor, nextTo2Ui, { kiutuStore: store });
+    expect(nextTo2Ui.warn).not.toHaveBeenCalled();
+    expect(store.current().month).toBe(2);
+    expect(isKiutuBonusActive(store.current())).toBe(true);
+    expect(monthParticipants(store.current())).toEqual([]);
+
+    // Month 2 Rebuild Kiutu roll automatically attaches +1 circumstance modifier
+    await startResearch(actor, makeResearchUi({ activity: "kiutu", skill: "crafting" }, "k-m2"), {
+      kiutuStore: store,
+    });
+    expect(actor.skills.crafting!.roll).toHaveBeenLastCalledWith({
+      dc: 24,
+      label: "Rebuild Kiutu (Crafting)",
+      modifiers: [{ label: "Rebuild Kiutu (previous month)", value: 1 }],
+      traits: ["downtime"],
+      extraRollOptions: [kiutuOption("k-m2", 2, "pc-1"), "downtime"],
+    });
+
+    // Rerolling Month 1 check from criticalSuccess -> success loses the Month 2 +1 bonus
+    await applyKiutuEntry(
+      store,
+      kiutuEntryFromMessage(makeRollMessage([m1Opt, "downtime"], "success", actor))!,
+    );
+    expect(store.current().month).toBe(2);
+    expect(isKiutuBonusActive(store.current())).toBe(false);
+    await startResearch(
+      actor,
+      makeResearchUi({ activity: "kiutu", skill: "society" }, "k-m2-after-loss"),
+      { kiutuStore: store },
+    );
+    expect(actor.skills.society!.roll).toHaveBeenLastCalledWith({
+      dc: 24,
+      label: "Rebuild Kiutu (Society)",
+      traits: ["downtime"],
+      extraRollOptions: [kiutuOption("k-m2-after-loss", 2, "pc-1"), "downtime"],
+    });
+
+    // Rerolling Month 1 check back to criticalSuccess restores the Month 2 +1 bonus
+    await applyKiutuEntry(
+      store,
+      kiutuEntryFromMessage(makeRollMessage([m1Opt, "downtime"], "criticalSuccess", actor))!,
+    );
+    expect(isKiutuBonusActive(store.current())).toBe(true);
+
+    // Advance to Month 3 (no warning), then Month 4 (soft warning, rolls still allowed)
+    const nextTo3Ui = makeResearchUi({ kiutuAction: { kind: "next-month" } }, "nm-3");
+    await startResearch(actor, nextTo3Ui, { kiutuStore: store });
+    expect(store.current().month).toBe(3);
+    expect(nextTo3Ui.warn).not.toHaveBeenCalled();
+
+    const nextTo4Ui = makeResearchUi({ kiutuAction: { kind: "next-month" } }, "nm-4");
+    await startResearch(actor, nextTo4Ui, { kiutuStore: store });
+    expect(store.current().month).toBe(4);
+    expect(nextTo4Ui.warn).toHaveBeenCalledWith(expect.stringContaining("Month 4"));
+
+    // Idempotent advanceKiutuMonth with duplicate ID is a no-op
+    expect((await advanceKiutuMonth(store, "nm-4")).month).toBe(4);
+
+    // Rolling in Month 4 is still permitted (not hard-blocked) and omits bonus since Month 3 had no crit
+    await startResearch(actor, makeResearchUi({ activity: "kiutu", skill: "athletics" }, "k-m4"), {
+      kiutuStore: store,
+    });
+    expect(actor.skills.athletics!.roll).toHaveBeenLastCalledWith({
+      dc: 24,
+      label: "Rebuild Kiutu (Athletics)",
+      traits: ["downtime"],
+      extraRollOptions: [kiutuOption("k-m4", 4, "pc-1"), "downtime"],
+    });
   });
 });
 
@@ -402,5 +516,168 @@ describe("Rebuild Kiutu Foundry adapter", () => {
     await rerollCard.children[1]!.click();
     expect(store.current().rp).toBe(0);
     expect(hasNextMonthBonus(store.current(), 1)).toBe(false);
+  });
+
+  it("renders GM-only Bloodsalt/Kiutu status and Next Month control in /research, attaches PF2e +1 modifier, and keeps player chat cards countdown-free", async () => {
+    const { actor } = makePc("pc-1", 'Nia <"Hero">');
+    let storedKiutu: StoredKiutuState = {};
+    let nextButtonAction: "research" | "next-month" = "next-month";
+    let idSeq = 0;
+    const warn = vi.fn();
+    const dialogContents: string[] = [];
+    const createdModifiers: object[] = [];
+    class FakeModifier {
+      constructor(public data: object) {
+        createdModifiers.push(data);
+      }
+    }
+    const fields: Record<string, string> = {
+      activity: "kiutu",
+      actor: "0",
+      skill: "crafting",
+      dc: "24",
+    };
+    const wait = vi.fn(
+      async (config: {
+        content: string;
+        buttons: {
+          action: string;
+          label: string;
+          callback: (
+            e: unknown,
+            b: { form: { elements: { namedItem(n: string): { value: string } | null } } },
+          ) => unknown;
+        }[];
+      }) => {
+        dialogContents.push(config.content);
+        const button = config.buttons.find((b) => b.action === nextButtonAction);
+        expect(button).toBeDefined();
+        return button!.callback(null, {
+          form: {
+            elements: { namedItem: (name: string) => ({ value: fields[name] ?? "" }) },
+          },
+        });
+      },
+    );
+
+    vi.stubGlobal("game", {
+      user: { isGM: true, character: null },
+      actors: [actor],
+      pf2e: { Modifier: FakeModifier },
+      settings: {
+        register: vi.fn(),
+        get: (_scope: string, key: string) => (key === KIUTU_STATE_KEY ? storedKiutu : undefined),
+        set: vi.fn(async (_scope: string, key: string, value: unknown) => {
+          if (key === KIUTU_STATE_KEY) storedKiutu = structuredClone(value as StoredKiutuState);
+        }),
+      },
+      modules: { get: () => ({}) },
+    });
+    vi.stubGlobal("canvas", { tokens: { controlled: [] } });
+    vi.stubGlobal("ui", { notifications: { warn } });
+    vi.stubGlobal("foundry", {
+      utils: {
+        randomID: () => `id-${++idSeq}`,
+        escapeHTML: (s: string) =>
+          s
+            .replaceAll("&", "&amp;")
+            .replaceAll("<", "&lt;")
+            .replaceAll(">", "&gt;")
+            .replaceAll('"', "&quot;"),
+      },
+      applications: { api: { DialogV2: { wait } } },
+    });
+    vi.stubGlobal("document", { createElement: createFakeEl });
+
+    // Record a Month 1 Critical Success so participation & next-month bonus populate
+    const store: KiutuStore = {
+      read: () => structuredClone(storedKiutu),
+      write: async (next) => {
+        storedKiutu = structuredClone(next);
+      },
+    };
+    await applyKiutuEntry(
+      store,
+      kiutuEntryFromMessage(
+        makeRollMessage([kiutuOption("m1-c1", 1, "pc-1"), "downtime"], "criticalSuccess", actor),
+      )!,
+    );
+
+    // Month 1 dialog shows Month 1/3, RP 1, Inactive bonus (earned for Month 2), and escaped participant; clicking Next Month advances to Month 2
+    nextButtonAction = "next-month";
+    await research(actor, { activity: "kiutu" });
+    expect(dialogContents[0]).toContain("Month 1/3");
+    expect(dialogContents[0]).toContain("Restoration Points (RP): 1");
+    expect(dialogContents[0]).toContain("Inactive");
+    expect(dialogContents[0]).toContain("Nia &lt;&quot;Hero&quot;&gt; (Rebuild Kiutu)");
+    expect(dialogContents[0]).not.toContain('Nia <"Hero">');
+    expect(storedKiutu.month).toBe(2);
+    expect(warn).not.toHaveBeenCalled();
+
+    // Month 2 dialog shows active +1 bonus and cleared participation; rolling attaches PF2e +1 circumstance Modifier
+    nextButtonAction = "research";
+    await research(actor, { activity: "kiutu" });
+    expect(dialogContents[1]).toContain("Month 2/3");
+    expect(dialogContents[1]).toContain("Active");
+    expect(dialogContents[1]).toContain("None");
+    expect(createdModifiers).toEqual([
+      {
+        slug: "rebuild-kiutu",
+        label: "Rebuild Kiutu (previous month)",
+        modifier: 1,
+        type: "circumstance",
+      },
+    ]);
+    expect(actor.skills.crafting!.roll).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        dc: 24,
+        modifiers: [expect.any(FakeModifier)],
+        traits: ["downtime"],
+      }),
+    );
+
+    // Advance Month 2 -> Month 3 (no warning); Month 3 dialog shows "Month 3/3 — Chapter 2 ready" badge
+    nextButtonAction = "next-month";
+    await research(actor, { activity: "kiutu" });
+    expect(storedKiutu.month).toBe(3);
+    expect(warn).not.toHaveBeenCalled();
+
+    // Player-facing Apply Card during Month 3 hides the countdown and Chapter 2 readiness
+    const m3Msg = makeRollMessage([kiutuOption("m3-c1", 3, "pc-1"), "downtime"], "success", actor);
+    const playerHtml = createFakeEl("div");
+    renderKiutuCard(m3Msg, playerHtml as unknown as HTMLElement, false, store);
+    const playerText = playerHtml.children[0]!.children[0]!.textContent;
+    expect(playerText).toBe("Rebuild Kiutu: Restoration Points 1 → 2 (+1).");
+    expect(playerText).not.toMatch(/month\s+\d|chapter\s+2|ready/i);
+
+    // Advance Month 3 -> Month 4 shows Month 3 badge in dialog, triggers soft warning on advance
+    nextButtonAction = "next-month";
+    await research(actor, { activity: "kiutu" });
+    expect(dialogContents[3]).toContain("Month 3/3 — Chapter 2 ready");
+    expect(storedKiutu.month).toBe(4);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("Month 4"));
+
+    // Month 4 dialog displays soft warning text AND still allows rolling Rebuild Kiutu
+    nextButtonAction = "research";
+    await research(actor, { activity: "kiutu" });
+    expect(dialogContents[4]).toContain("Month 4 exceeds the 3-month Bloodsalt downtime window");
+    expect(actor.skills.crafting!.roll).toHaveBeenCalledTimes(2);
+
+    // renderKiutuStatus formats all three participation types and escapes actor names
+    const html = renderKiutuStatus({
+      month: 2,
+      rp: 3,
+      critsByMonth: { 1: 1 },
+      participation: {
+        2: {
+          a1: { actorId: "a1", actorName: "<Alice>", activity: "kiutu" },
+          a2: { actorId: "a2", actorName: "Bob", activity: "bloodsalt-research" },
+          a3: { actorId: "a3", actorName: "Cara", activity: "downtime-skip" },
+        },
+      },
+    });
+    expect(html).toContain("&lt;Alice&gt; (Rebuild Kiutu)");
+    expect(html).toContain("Bob (Bloodsalt Research)");
+    expect(html).toContain("Cara (Downtime Skip)");
   });
 });

@@ -9,8 +9,10 @@ import {
   cramCheckCount,
   cramEligibility,
   dcForLevel,
+  isKiutuBonusActive,
   isKiutuSkill,
   isResearchSiteId,
+  kiutuMonthStatus,
   normalizeKiutuState,
   researchDc,
   researchSkills,
@@ -18,6 +20,7 @@ import {
   type BranchId,
   type BranchKind,
   type DegreeOfSuccess,
+  type KiutuState,
   type ResearchSiteId,
 } from "../rules/index.js";
 import {
@@ -27,7 +30,7 @@ import {
   type StudyActivity,
   type StudyEntry,
 } from "./academia.js";
-import { kiutuOption, type KiutuStore } from "./kiutu.js";
+import { advanceKiutuMonth, kiutuOption, type KiutuStore } from "./kiutu.js";
 
 /** The slice of a PF2e `Statistic` this module uses. */
 export interface StatisticLike {
@@ -115,8 +118,12 @@ export interface ResearchFlag {
 
 export type ResearchActivity = "practical-research" | "kiutu";
 
+export type KiutuDialogAction = { kind: "next-month" };
+
 export interface ResearchPick {
   activity?: ResearchActivity;
+  /** GM-only Bloodsalt/Kiutu control action chosen instead of a check. */
+  kiutuAction?: KiutuDialogAction;
   actor: StudyActor;
   kind?: BranchKind;
   site?: ResearchSiteId;
@@ -129,6 +136,7 @@ export interface ResearchPick {
 
 export interface ResearchPickOptions {
   initialActivity?: ResearchActivity;
+  kiutuState?: KiutuState;
 }
 
 export interface StartResearchOptions {
@@ -145,7 +153,7 @@ export interface ResearchUi {
   postResearch(actor: StudyActor, data: ResearchFlag): Promise<unknown>;
   postSkip: StudyUi["postSkip"];
   /** A PF2e circumstance modifier to add to a single check. */
-  circumstance(label: string, value: number): object;
+  circumstance(label: string, value: number, slug?: string): object;
   newId(): string;
 }
 
@@ -332,10 +340,23 @@ export async function startResearch(
   if (list.length === 0) {
     return ui.warn("Select a token or assign a character for Practical Research.");
   }
-  const picked = options?.initialActivity
-    ? await ui.pickResearch(list, { initialActivity: options.initialActivity })
-    : await ui.pickResearch(list);
+  const pickOptions: ResearchPickOptions = {
+    ...(options?.initialActivity ? { initialActivity: options.initialActivity } : {}),
+    ...(options?.kiutuStore ? { kiutuState: normalizeKiutuState(options.kiutuStore.read()) } : {}),
+  };
+  const picked =
+    Object.keys(pickOptions).length > 0
+      ? await ui.pickResearch(list, pickOptions)
+      : await ui.pickResearch(list);
   if (!picked) return;
+  if (picked.kiutuAction) {
+    if (picked.kiutuAction.kind === "next-month" && options?.kiutuStore) {
+      const next = await advanceKiutuMonth(options.kiutuStore, ui.newId());
+      const { warning } = kiutuMonthStatus(next);
+      if (warning) ui.warn(warning);
+    }
+    return;
+  }
   const activity: ResearchActivity = picked.activity ?? "practical-research";
   if (activity === "kiutu") {
     const statistic =
@@ -345,14 +366,17 @@ export async function startResearch(
     }
     const dc =
       picked.dc !== undefined && Number.isFinite(picked.dc) && picked.dc > 0 ? picked.dc : KIUTU_DC;
-    const { month } = normalizeKiutuState(options?.kiutuStore?.read());
+    const kiutu = normalizeKiutuState(options?.kiutuStore?.read());
     const id = ui.newId();
     const actorId = picked.actor.id ?? picked.actor.name;
     await statistic.roll({
       dc,
       label: `Rebuild Kiutu (${statistic.label})`,
+      ...(isKiutuBonusActive(kiutu)
+        ? { modifiers: [ui.circumstance("Rebuild Kiutu (previous month)", 1, "rebuild-kiutu")] }
+        : {}),
       traits: ["downtime"],
-      extraRollOptions: [kiutuOption(id, month, actorId), "downtime"],
+      extraRollOptions: [kiutuOption(id, kiutu.month, actorId), "downtime"],
     });
     return;
   }
