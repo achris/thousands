@@ -4,7 +4,13 @@ import { existsSync, readFileSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { MANIFEST_URL, releaseUrls } from "../scripts/package-release.mjs";
-import { ACADEMIA_FEATS, PACK_ID, type PF2eFeatSource } from "../src/feats/index.js";
+import { ACADEMIA_FEATS, PACK_ID, sluggify, type PF2eFeatSource } from "../src/feats/index.js";
+import {
+  MACRO_PACK_ID,
+  THOUSANDS_MACROS,
+  macroIdFromSlug,
+  type FoundryMacroSource,
+} from "../src/macros/index.js";
 
 const root = resolve(import.meta.dirname, "..");
 const dist = resolve(root, "dist");
@@ -33,7 +39,14 @@ interface Manifest {
   esmodules: string[];
   styles: string[];
   languages: { lang: string; path: string }[];
-  packs: { name: string; label: string; path: string; type: string; system: string }[];
+  packs: {
+    name: string;
+    label: string;
+    path: string;
+    type: string;
+    system: string;
+    ownership: Record<string, string>;
+  }[];
 }
 
 let manifest: Manifest;
@@ -67,6 +80,14 @@ describe("dist/module.json", () => {
         label: "Academia Feats",
         path: `packs/${PACK_ID}`,
         type: "Item",
+        system: "pf2e",
+        ownership: { PLAYER: "OBSERVER", ASSISTANT: "OWNER" },
+      },
+      {
+        name: MACRO_PACK_ID,
+        label: "Strength of Thousands Macros",
+        path: `packs/${MACRO_PACK_ID}`,
+        type: "Macro",
         system: "pf2e",
         ownership: { PLAYER: "OBSERVER", ASSISTANT: "OWNER" },
       },
@@ -110,6 +131,42 @@ describe("dist/module.json", () => {
     await db.close();
     expect(stored).toHaveLength(ACADEMIA_FEATS.length);
   }, 30_000);
+
+  it("compiles all six hotbar macros into the LevelDB macros pack in dist", async () => {
+    const packDir = resolve(dist, "packs", MACRO_PACK_ID);
+    expect(existsSync(packDir)).toBe(true);
+    const opts = { keyEncoding: "utf8", valueEncoding: "json" } as const;
+    const db = new ClassicLevel<string, FoundryMacroSource>(packDir, {
+      ...opts,
+      createIfMissing: false,
+    });
+    const macrosDb = db.sublevel<string, FoundryMacroSource>("macros", opts);
+    const entries = await macrosDb.iterator().all();
+    await db.close();
+
+    expect(entries).toHaveLength(6);
+    expect(entries).toHaveLength(THOUSANDS_MACROS.length);
+
+    const byName = new Map(entries.map(([, doc]) => [doc.name, doc]));
+    for (const [key, doc] of entries) {
+      expect(key).toBe(doc._id);
+      expect(doc._id).toBe(macroIdFromSlug(sluggify(doc.name)));
+      expect(doc.type).toBe("script");
+      expect(doc.scope).toBe("global");
+    }
+
+    const expectedCommands: Record<string, string> = {
+      Study: 'game.modules.get("thousands")?.api?.study()',
+      "Practical Research": 'game.modules.get("thousands")?.api?.research()',
+      "Promote Academic Rank": 'game.modules.get("thousands")?.api?.promote()',
+      "Befriend Spire Dormitory": 'game.modules.get("thousands")?.api?.befriend()',
+      Influence: 'game.modules.get("thousands")?.api?.influence()',
+      "Combat Ruse": 'game.modules.get("thousands")?.api?.ruse()',
+    };
+    for (const [name, command] of Object.entries(expectedCommands)) {
+      expect(byName.get(name)?.command, name).toBe(command);
+    }
+  }, 30_000);
 });
 
 describe("release packaging", () => {
@@ -142,6 +199,8 @@ describe("release packaging", () => {
     expect(entries).toContain("module.js");
     expect(entries).toContain("styles/module.css");
     expect(entries).toContain("lang/en.json");
+    expect(entries).toContain(`packs/${PACK_ID}/CURRENT`);
+    expect(entries).toContain(`packs/${MACRO_PACK_ID}/CURRENT`);
     expect(entries.some((e) => e.startsWith("dist/"))).toBe(false);
 
     const zippedManifest = JSON.parse(
