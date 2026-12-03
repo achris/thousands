@@ -1,5 +1,6 @@
 import {
   BRANCHES,
+  KIUTU_DC,
   MAX_BRANCH_LEVEL,
   RESEARCH_SITES,
   STUDENTS,
@@ -8,7 +9,9 @@ import {
   cramCheckCount,
   cramEligibility,
   dcForLevel,
+  isKiutuSkill,
   isResearchSiteId,
+  normalizeKiutuState,
   researchDc,
   researchSkills,
   siteTally,
@@ -24,6 +27,7 @@ import {
   type StudyActivity,
   type StudyEntry,
 } from "./academia.js";
+import { kiutuOption, type KiutuStore } from "./kiutu.js";
 
 /** The slice of a PF2e `Statistic` this module uses. */
 export interface StatisticLike {
@@ -40,7 +44,11 @@ export interface StatisticLike {
   }): Promise<unknown>;
 }
 
-export type StudyActor = ActorLike & { name: string; skills: Record<string, StatisticLike> };
+export type StudyActor = ActorLike & {
+  id?: string;
+  name: string;
+  skills: Record<string, StatisticLike>;
+};
 
 export type CheckChoice = { kind: BranchKind; slug: string; label: string };
 export type AllowedActivities = Partial<Record<StudyActivity, boolean>>;
@@ -105,9 +113,12 @@ export interface ResearchFlag {
   note?: string;
 }
 
+export type ResearchActivity = "practical-research" | "kiutu";
+
 export interface ResearchPick {
+  activity?: ResearchActivity;
   actor: StudyActor;
-  kind: BranchKind;
+  kind?: BranchKind;
   site?: ResearchSiteId;
   telepathy?: boolean;
   skill?: string;
@@ -116,8 +127,20 @@ export interface ResearchPick {
   note?: string;
 }
 
+export interface ResearchPickOptions {
+  initialActivity?: ResearchActivity;
+}
+
+export interface StartResearchOptions {
+  initialActivity?: ResearchActivity;
+  kiutuStore?: KiutuStore;
+}
+
 export interface ResearchUi {
-  pickResearch(actors: readonly StudyActor[]): Promise<ResearchPick | null>;
+  pickResearch(
+    actors: readonly StudyActor[],
+    options?: ResearchPickOptions,
+  ): Promise<ResearchPick | null>;
   warn(text: string): void;
   postResearch(actor: StudyActor, data: ResearchFlag): Promise<unknown>;
   postSkip: StudyUi["postSkip"];
@@ -299,27 +322,50 @@ function validateResearchActor(actor: StudyActor, ui: ResearchUi): AcademiaState
   return state;
 }
 
-/** Runs Practical Research: GM picks character, branch, check (skill+DC or direct outcome), and optional reward note. */
+/** Runs Practical Research or Rebuild Kiutu: GM picks character, activity, and check options. */
 export async function startResearch(
   actors: StudyActor | readonly StudyActor[],
   ui: ResearchUi,
+  options?: StartResearchOptions,
 ): Promise<void> {
   const list = Array.isArray(actors) ? (actors as readonly StudyActor[]) : [actors as StudyActor];
   if (list.length === 0) {
     return ui.warn("Select a token or assign a character for Practical Research.");
   }
-  if (list.length === 1 && !validateResearchActor(list[0]!, ui)) return;
-  const picked = await ui.pickResearch(list);
+  const picked = options?.initialActivity
+    ? await ui.pickResearch(list, { initialActivity: options.initialActivity })
+    : await ui.pickResearch(list);
   if (!picked) return;
+  const activity: ResearchActivity = picked.activity ?? "practical-research";
+  if (activity === "kiutu") {
+    const statistic =
+      picked.skill && isKiutuSkill(picked.skill) ? picked.actor.skills[picked.skill] : undefined;
+    if (!statistic) {
+      return ui.warn("Choose Athletics, Crafting, or Society for Rebuild Kiutu.");
+    }
+    const dc =
+      picked.dc !== undefined && Number.isFinite(picked.dc) && picked.dc > 0 ? picked.dc : KIUTU_DC;
+    const { month } = normalizeKiutuState(options?.kiutuStore?.read());
+    const id = ui.newId();
+    const actorId = picked.actor.id ?? picked.actor.name;
+    await statistic.roll({
+      dc,
+      label: `Rebuild Kiutu (${statistic.label})`,
+      traits: ["downtime"],
+      extraRollOptions: [kiutuOption(id, month, actorId), "downtime"],
+    });
+    return;
+  }
   const state = validateResearchActor(picked.actor, ui);
   if (!state) return;
   if (state.flags.skipDowntime) {
     await ui.postSkip(picked.actor, ui.newId(), "practical-research");
     return;
   }
-  const branch = state.branches[picked.kind];
-  if (!branch) {
-    return ui.warn(`${picked.actor.name} has no ${picked.kind} branch feat.`);
+  const kind = picked.kind;
+  const branch = kind ? state.branches[kind] : undefined;
+  if (!kind || !branch) {
+    return ui.warn(`${picked.actor.name} has no ${kind ?? "selected"} branch feat.`);
   }
   const note = picked.note?.trim() || undefined;
   const { site } = picked;
@@ -333,7 +379,7 @@ export async function startResearch(
     const check = (picked.skill && picked.actor.skills[picked.skill]?.label) || picked.skill;
     await ui.postResearch(picked.actor, {
       id,
-      kind: picked.kind,
+      kind,
       degree: picked.outcome,
       ...(site ? { site } : {}),
       ...(telepathy === false ? { telepathy } : {}),
@@ -353,7 +399,7 @@ export async function startResearch(
     ...(info && tally?.penalty ? { modifiers: [ui.circumstance(info.label, tally.penalty)] } : {}),
     traits: ["downtime"],
     extraRollOptions: [
-      studyOption(id, "practical-research", picked.kind),
+      studyOption(id, "practical-research", kind),
       ...(site ? [researchSiteOption(site, telepathy)] : []),
       ...(note ? [researchNoteOption(note)] : []),
       "downtime",

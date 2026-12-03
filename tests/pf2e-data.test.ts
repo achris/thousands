@@ -14,6 +14,7 @@ import {
   BRANCHES,
   BRANCH_IDS,
   INFLUENCE_FIGURES,
+  KIUTU_SKILLS,
   PF2E_CONDITION_UUIDS,
   RUSE_SKILLS,
   RUSE_TRAITS,
@@ -173,6 +174,10 @@ describe("real PF2e system data", () => {
         const key = `${spec.slug.charAt(0).toUpperCase()}${spec.slug.slice(1)}`;
         expect(langEn.PF2E.Skill[key], `${fig.id}:${spec.slug}`).toBeTruthy();
       }
+    }
+    for (const slug of KIUTU_SKILLS) {
+      const key = `${slug.charAt(0).toUpperCase()}${slug.slice(1)}`;
+      expect(langEn.PF2E.Skill[key], `kiutu:${slug}`).toBeTruthy();
     }
     for (const slug of RUSE_SKILLS) {
       const key = `${slug.charAt(0).toUpperCase()}${slug.slice(1)}`;
