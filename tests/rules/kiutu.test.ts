@@ -1,20 +1,28 @@
 import { describe, expect, it } from "vitest";
 import {
+  BLOODSALT_RESEARCH_XP,
   KIUTU_ACTIVITY_LABELS,
   KIUTU_DC,
+  KIUTU_DISTRESS_RP_TARGET,
+  KIUTU_MAX_RP_XP,
   KIUTU_MONTHS,
+  KIUTU_RP_XP,
   KIUTU_SKILLS,
+  KIUTU_SURVIVOR_TIERS,
   actorParticipation,
   hasNextMonthBonus,
   isKiutuBonusActive,
   isKiutuSkill,
+  kiutuChapter2Summary,
   kiutuMonthStatus,
+  kiutuSurvivorTier,
   monthParticipants,
   normalizeKiutuState,
   planKiutu,
   replayKiutu,
   type DegreeOfSuccess,
   type KiutuOperation,
+  type KiutuSurvivorTierId,
 } from "../../src/rules/index.js";
 
 describe("Rebuild Kiutu rules", () => {
@@ -431,5 +439,62 @@ describe("Rebuild Kiutu rules", () => {
       ops[5]!,
     ]);
     expect(rerolledGain.state.bloodsaltResearchSuccesses).toBe(3);
+  });
+
+  it("computes Chapter 2 survivor tiers, distress-check DC adjustments, and XP totals with the 150 XP RP cap", () => {
+    expect(KIUTU_RP_XP).toBe(30);
+    expect(KIUTU_MAX_RP_XP).toBe(150);
+    expect(BLOODSALT_RESEARCH_XP).toBe(10);
+    expect(KIUTU_DISTRESS_RP_TARGET).toBe(5);
+    expect(KIUTU_SURVIVOR_TIERS.map((tier) => tier.id)).toEqual(["0", "1-2", "3-4", "5+"]);
+
+    const cases: [number, number, KiutuSurvivorTierId, string, number, number, number, number][] = [
+      // [rp, bloodsaltResearchSuccesses, tierId, tierLabel, distressAdj, rpXp, researchXp, totalXp]
+      [0, 0, "0", "0 RP", 5, 0, 0, 0],
+      [1, 0, "1-2", "1–2 RP", 4, 30, 0, 30],
+      [2, 1, "1-2", "1–2 RP", 3, 60, 10, 70],
+      [3, 2, "3-4", "3–4 RP", 2, 90, 20, 110],
+      [4, 3, "3-4", "3–4 RP", 1, 120, 30, 150],
+      [5, 2, "5+", "5+ RP", 0, 150, 20, 170],
+      [6, 4, "5+", "5+ RP", 0, 150, 40, 190],
+      [9, 5, "5+", "5+ RP", 0, 150, 50, 200],
+    ];
+
+    for (const [
+      rp,
+      bloodsaltResearchSuccesses,
+      tierId,
+      tierLabel,
+      distressDcAdjustment,
+      rpXp,
+      researchXp,
+      totalXp,
+    ] of cases) {
+      expect(kiutuSurvivorTier(rp)).toMatchObject({ id: tierId, label: tierLabel });
+      const summary = kiutuChapter2Summary({ month: 3, rp, bloodsaltResearchSuccesses });
+      expect(summary).toMatchObject({
+        month: 3,
+        rp,
+        survivorTier: expect.objectContaining({ id: tierId, label: tierLabel }),
+        distressDcAdjustment,
+        bloodsaltResearchSuccesses,
+        rpXp,
+        researchXp,
+        totalXp,
+      });
+    }
+
+    // Negative or missing inputs normalize safely to 0 RP / 0 research successes
+    expect(kiutuSurvivorTier(-2).id).toBe("0");
+    expect(kiutuChapter2Summary()).toMatchObject({
+      month: 1,
+      rp: 0,
+      survivorTier: expect.objectContaining({ id: "0", label: "0 RP" }),
+      distressDcAdjustment: 5,
+      bloodsaltResearchSuccesses: 0,
+      rpXp: 0,
+      researchXp: 0,
+      totalXp: 0,
+    });
   });
 });

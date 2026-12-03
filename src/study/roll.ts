@@ -37,6 +37,7 @@ import {
 } from "./academia.js";
 import {
   advanceKiutuMonth,
+  formatKiutuSummary,
   kiutuOption,
   resetKiutu,
   type KiutuFlag,
@@ -146,7 +147,10 @@ export interface ResearchFlag {
 export type ResearchActivity = "practical-research" | "kiutu";
 
 export type KiutuDialogAction =
-  { kind: "next-month" } | { kind: "adjust"; change: KiutuAdjustment } | { kind: "reset" };
+  | { kind: "next-month" }
+  | { kind: "adjust"; change: KiutuAdjustment }
+  | { kind: "reset" }
+  | { kind: "summary" };
 
 export interface ResearchPick {
   activity?: ResearchActivity;
@@ -181,6 +185,7 @@ export interface ResearchUi {
   postResearch(actor: StudyActor, data: ResearchFlag): Promise<unknown>;
   postKiutu?(text: string, data: KiutuFlag): Promise<unknown>;
   postSkip: StudyUi["postSkip"];
+  postKiutuSummary?(text: string): Promise<unknown>;
   /** A PF2e circumstance modifier to add to a single check. */
   circumstance(label: string, value: number, slug?: string): object;
   newId(): string;
@@ -412,6 +417,8 @@ export async function startResearch(
           ? `GM adjusts Restoration Points (${normalized.amount >= 0 ? `+${normalized.amount}` : normalized.amount}).`
           : `GM sets Restoration Points to ${Math.max(0, normalized.rp)}.`;
       await ui.postKiutu?.(label, { id: ui.newId(), op });
+    } else if (picked.kiutuAction.kind === "summary") {
+      await ui.postKiutuSummary?.(formatKiutuSummary(options?.kiutuStore?.read()));
     }
     return;
   }
