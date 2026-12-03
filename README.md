@@ -89,6 +89,13 @@ GMs type `/influence` in chat (optionally `/influence contact`, `/influence disc
 - **GM only**: The dialog, rolls, and direct adjustments (including **Mark Contacted** and **Clear Contact**) are GM-only. Rolls are made in the private GM message mode, and summaries, direct adjustments, and automatic Contact cards are whispered to the GM. Sihar has no Discover checks.
 - **GM Apply cards**: Rolled checks and GM direct adjustments post a chat card showing degree shifts, newly unlocked thresholds, and automatic Nkiruka IP awards; the module never shows players a result before it is applied. Clicking **Apply** commits updates idempotently, and on a reroll replaces that roll's earlier result and recalculates later applied results and adjustments in their original order, whispering the GM any threshold rewards gained or lost and any Contact changes.
 
+## Hotbar Macros
+
+Open the **Strength of Thousands Macros** (`thousands.macros`) compendium pack (visible to both players and GMs) and drag any script macro directly onto the Foundry hotbar instead of typing slash commands:
+
+- **Players and GMs**: `Study` (`/study`), `Befriend Spire Dormitory` (`/befriend`), and `Combat Ruse` (`/ruse`).
+- **GMs only**: `Practical Research` (`/research`), `Promote Academic Rank` (`/promote`), and `Influence` (`/influence`).
+
 ## Local development
 
 Requires Node.js 22 or later and `zip` / `unzip`.
