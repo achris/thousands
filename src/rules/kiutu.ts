@@ -46,6 +46,9 @@ export interface KiutuState {
   bloodsaltResearchSuccesses: number;
 }
 
+/** Direct GM Restoration Points adjustment payload. */
+export type KiutuAdjustment = { mode: "delta"; amount: number } | { mode: "set"; rp: number };
+
 /** Mutating operations replayed chronologically from base state. */
 export type KiutuOperation =
   | {
@@ -70,6 +73,13 @@ export type KiutuOperation =
     }
   | {
       kind: "next-month";
+    }
+  | {
+      kind: "adjust";
+      change: KiutuAdjustment;
+    }
+  | {
+      kind: "reset";
     };
 
 export interface KiutuPlan {
@@ -180,6 +190,46 @@ export function planKiutu(rawState: Partial<KiutuState>, op: KiutuOperation): Ki
       delta: 0,
       grantsNextMonthBonus: false,
       summary: `${baseLabel}${bonusNote}.`,
+    };
+  }
+  if (op.kind === "adjust") {
+    const rpBefore = state.rp;
+    if (op.change.mode === "delta") {
+      const amount = Number.isFinite(op.change.amount) ? Math.trunc(op.change.amount) : 0;
+      const rawAfter = rpBefore + amount;
+      const rpAfter = Math.max(0, rawAfter);
+      const delta = rpAfter - rpBefore;
+      const nextState: KiutuState = { ...state, rp: rpAfter };
+      const summary =
+        amount > 0
+          ? `Restoration Points ${rpBefore} → ${rpAfter} (+${delta}).`
+          : amount < 0
+            ? rpBefore === 0
+              ? "Restoration Points 0 → 0 (minimum 0)."
+              : rawAfter < 0
+                ? `Restoration Points ${rpBefore} → 0 (${delta}, minimum 0).`
+                : `Restoration Points ${rpBefore} → ${rpAfter} (${delta}).`
+            : `Restoration Points ${rpBefore} → ${rpAfter} (no change).`;
+      return { nextState, rpBefore, rpAfter, delta, grantsNextMonthBonus: false, summary };
+    }
+    const rawTarget = Number.isFinite(op.change.rp) ? Math.floor(op.change.rp) : 0;
+    const clamped = rawTarget < 0;
+    const rpAfter = Math.max(0, rawTarget);
+    const delta = rpAfter - rpBefore;
+    const nextState: KiutuState = { ...state, rp: rpAfter };
+    const summary = clamped
+      ? `Restoration Points ${rpBefore} → 0 (set to 0, minimum 0).`
+      : `Restoration Points ${rpBefore} → ${rpAfter} (set to ${rpAfter}).`;
+    return { nextState, rpBefore, rpAfter, delta, grantsNextMonthBonus: false, summary };
+  }
+  if (op.kind === "reset") {
+    return {
+      nextState: normalizeKiutuState(),
+      rpBefore: state.rp,
+      rpAfter: 0,
+      delta: -state.rp,
+      grantsNextMonthBonus: false,
+      summary: "Reset Bloodsalt/Kiutu tracker to Month 1 and 0 Restoration Points.",
     };
   }
   if (op.kind === "downtime-skip") {

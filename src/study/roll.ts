@@ -22,6 +22,8 @@ import {
   type BranchId,
   type BranchKind,
   type DegreeOfSuccess,
+  type KiutuAdjustment,
+  type KiutuOperation,
   type KiutuParticipationActivity,
   type KiutuState,
   type ResearchSiteId,
@@ -33,7 +35,13 @@ import {
   type StudyActivity,
   type StudyEntry,
 } from "./academia.js";
-import { advanceKiutuMonth, kiutuOption, type KiutuStore } from "./kiutu.js";
+import {
+  advanceKiutuMonth,
+  kiutuOption,
+  resetKiutu,
+  type KiutuFlag,
+  type KiutuStore,
+} from "./kiutu.js";
 
 /** The slice of a PF2e `Statistic` this module uses. */
 export interface StatisticLike {
@@ -137,7 +145,8 @@ export interface ResearchFlag {
 
 export type ResearchActivity = "practical-research" | "kiutu";
 
-export type KiutuDialogAction = { kind: "next-month" };
+export type KiutuDialogAction =
+  { kind: "next-month" } | { kind: "adjust"; change: KiutuAdjustment } | { kind: "reset" };
 
 export interface ResearchPick {
   activity?: ResearchActivity;
@@ -170,6 +179,7 @@ export interface ResearchUi {
   ): Promise<ResearchPick | null>;
   warn(text: string): void;
   postResearch(actor: StudyActor, data: ResearchFlag): Promise<unknown>;
+  postKiutu?(text: string, data: KiutuFlag): Promise<unknown>;
   postSkip: StudyUi["postSkip"];
   /** A PF2e circumstance modifier to add to a single check. */
   circumstance(label: string, value: number, slug?: string): object;
@@ -381,6 +391,27 @@ export async function startResearch(
       const next = await advanceKiutuMonth(options.kiutuStore, ui.newId());
       const { warning } = kiutuMonthStatus(next);
       if (warning) ui.warn(warning);
+    } else if (picked.kiutuAction.kind === "reset" && options?.kiutuStore) {
+      await resetKiutu(options.kiutuStore, ui.newId());
+    } else if (picked.kiutuAction.kind === "adjust") {
+      const { change } = picked.kiutuAction;
+      if (
+        (change.mode === "delta" && !Number.isFinite(change.amount)) ||
+        (change.mode === "set" && !Number.isFinite(change.rp))
+      ) {
+        ui.warn("Enter a valid Restoration Points value.");
+        return;
+      }
+      const normalized: KiutuAdjustment =
+        change.mode === "delta"
+          ? { mode: "delta", amount: Math.trunc(change.amount) }
+          : { mode: "set", rp: Math.floor(change.rp) };
+      const op: KiutuOperation = { kind: "adjust", change: normalized };
+      const label =
+        normalized.mode === "delta"
+          ? `GM adjusts Restoration Points (${normalized.amount >= 0 ? `+${normalized.amount}` : normalized.amount}).`
+          : `GM sets Restoration Points to ${Math.max(0, normalized.rp)}.`;
+      await ui.postKiutu?.(label, { id: ui.newId(), op });
     }
     return;
   }

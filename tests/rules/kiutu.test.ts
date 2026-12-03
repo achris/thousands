@@ -227,6 +227,117 @@ describe("Rebuild Kiutu rules", () => {
     expect(isKiutuBonusActive(stillHasCrit.state)).toBe(true);
   });
 
+  it("plans and replays direct RP adjustments (+1, -1, Set) clamped at minimum 0 without altering month, bonuses, or participation", () => {
+    const start = normalizeKiutuState({
+      month: 2,
+      rp: 2,
+      critsByMonth: { 1: 1 },
+      participation: { 2: { a1: { actorId: "a1", actorName: "Nia", activity: "kiutu" } } },
+    });
+
+    const plus = planKiutu(start, { kind: "adjust", change: { mode: "delta", amount: 1 } });
+    expect(plus.rpBefore).toBe(2);
+    expect(plus.rpAfter).toBe(3);
+    expect(plus.delta).toBe(1);
+    expect(plus.grantsNextMonthBonus).toBe(false);
+    expect(plus.summary).toBe("Restoration Points 2 → 3 (+1).");
+    expect(plus.nextState).toEqual({ ...start, rp: 3 });
+
+    const minus = planKiutu(start, { kind: "adjust", change: { mode: "delta", amount: -1 } });
+    expect(minus.rpBefore).toBe(2);
+    expect(minus.rpAfter).toBe(1);
+    expect(minus.delta).toBe(-1);
+    expect(minus.summary).toBe("Restoration Points 2 → 1 (-1).");
+    expect(minus.nextState).toEqual({ ...start, rp: 1 });
+
+    const clampedMinus = planKiutu(normalizeKiutuState({ rp: 0 }), {
+      kind: "adjust",
+      change: { mode: "delta", amount: -1 },
+    });
+    expect(clampedMinus.rpBefore).toBe(0);
+    expect(clampedMinus.rpAfter).toBe(0);
+    expect(clampedMinus.delta).toBe(0);
+    expect(clampedMinus.summary).toBe("Restoration Points 0 → 0 (minimum 0).");
+
+    const setHigh = planKiutu(start, { kind: "adjust", change: { mode: "set", rp: 5 } });
+    expect(setHigh.rpBefore).toBe(2);
+    expect(setHigh.rpAfter).toBe(5);
+    expect(setHigh.delta).toBe(3);
+    expect(setHigh.summary).toBe("Restoration Points 2 → 5 (set to 5).");
+    expect(setHigh.nextState).toEqual({ ...start, rp: 5 });
+
+    const setZero = planKiutu(start, { kind: "adjust", change: { mode: "set", rp: 0 } });
+    expect(setZero.rpAfter).toBe(0);
+    expect(setZero.delta).toBe(-2);
+    expect(setZero.summary).toBe("Restoration Points 2 → 0 (set to 0).");
+
+    const setNegative = planKiutu(start, { kind: "adjust", change: { mode: "set", rp: -3 } });
+    expect(setNegative.rpAfter).toBe(0);
+    expect(setNegative.delta).toBe(-2);
+    expect(setNegative.summary).toBe("Restoration Points 2 → 0 (set to 0, minimum 0).");
+
+    // Step-by-step clamping during replay: 0 -> -1 (clamps to 0) -> +1 (becomes 1) -> set 4 -> -1 (becomes 3)
+    const replayed = replayKiutu(normalizeKiutuState(), [
+      { kind: "adjust", change: { mode: "delta", amount: -1 } },
+      { kind: "adjust", change: { mode: "delta", amount: 1 } },
+      { kind: "adjust", change: { mode: "set", rp: 4 } },
+      { kind: "adjust", change: { mode: "delta", amount: -1 } },
+    ]);
+    expect(replayed.state.rp).toBe(3);
+    expect(replayed.plans.map((p) => p.rpAfter)).toEqual([0, 1, 4, 3]);
+  });
+
+  it("plans and replays Reset to Month 1, 0 RP, no active or pending bonus, and empty participation/counts without corrupting later transitions", () => {
+    const dirtyBase = normalizeKiutuState({
+      month: 3,
+      rp: 4,
+      critsByMonth: { 2: 1, 3: 1 },
+      participation: {
+        2: { a1: { actorId: "a1", actorName: "Nia", activity: "kiutu" } },
+        3: { a2: { actorId: "a2", actorName: "Bob", activity: "bloodsalt-research" } },
+      },
+      bloodsaltResearchSuccesses: 2,
+    });
+
+    const resetPlan = planKiutu(dirtyBase, { kind: "reset" });
+    expect(resetPlan.rpBefore).toBe(4);
+    expect(resetPlan.rpAfter).toBe(0);
+    expect(resetPlan.delta).toBe(-4);
+    expect(resetPlan.grantsNextMonthBonus).toBe(false);
+    expect(resetPlan.nextState).toEqual({
+      month: 1,
+      rp: 0,
+      critsByMonth: {},
+      participation: {},
+      bloodsaltResearchSuccesses: 0,
+    });
+    expect(isKiutuBonusActive(resetPlan.nextState)).toBe(false);
+    expect(hasNextMonthBonus(resetPlan.nextState)).toBe(false);
+    expect(monthParticipants(resetPlan.nextState)).toEqual([]);
+    expect(monthParticipants(resetPlan.nextState, 2)).toEqual([]);
+    expect(monthParticipants(resetPlan.nextState, 3)).toEqual([]);
+
+    // Deterministic replay across pre-reset activity, reset, and post-reset check + month transition
+    const replayed = replayKiutu(dirtyBase, [
+      { kind: "adjust", change: { mode: "delta", amount: 1 } },
+      { kind: "bloodsalt-research", actorId: "a3", actorName: "Cara", month: 3, degree: "success" },
+      { kind: "reset" },
+      { kind: "check", actorId: "a1", actorName: "Nia", month: 1, degree: "criticalSuccess" },
+      { kind: "next-month" },
+    ]);
+    expect(replayed.state).toEqual({
+      month: 2,
+      rp: 1,
+      critsByMonth: { 1: 1 },
+      participation: {
+        1: { a1: { actorId: "a1", actorName: "Nia", activity: "kiutu" } },
+      },
+      bloodsaltResearchSuccesses: 0,
+    });
+    expect(isKiutuBonusActive(replayed.state)).toBe(true);
+    expect(monthParticipants(replayed.state)).toEqual([]);
+  });
+
   it("tracks per-month participation across all three activity types and replays Bloodsalt Practical Research success counts", () => {
     const base = normalizeKiutuState();
     const ops: KiutuOperation[] = [

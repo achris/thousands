@@ -37,6 +37,8 @@ import {
   kiutuEntryFromOperation,
   kiutuOption,
   parseKiutuOption,
+  resetKiutu,
+  type KiutuFlag,
   type KiutuStore,
   type StoredKiutuState,
 } from "../src/study/kiutu.js";
@@ -113,6 +115,7 @@ function makeResearchUi(
     circumstance: (label: string, value: number) => ({ label, value }),
     postSkip: vi.fn(async () => undefined),
     postResearch: vi.fn(async () => undefined),
+    postKiutu: vi.fn<(text: string, data: KiutuFlag) => Promise<void>>(async () => undefined),
     pickResearch: vi.fn(async (actors: readonly StudyActor[]) =>
       pick ? { actor: pick.actor ?? actors[0]!, ...pick } : null,
     ),
@@ -388,6 +391,214 @@ describe("Rebuild Kiutu workflow & store", () => {
       traits: ["downtime"],
       extraRollOptions: [kiutuOption("k-m4", 4, "pc-1"), "downtime"],
     });
+  });
+
+  it("posts Apply Cards for GM direct RP adjustments (+1, -1, Set), clamps at 0, and applies idempotently", async () => {
+    const { actor } = makePc("pc-1", "Nia");
+    const store = makeStore();
+
+    const makeFlagMsg = (flag: unknown): MessageLike => ({
+      flags: { thousands: { kiutu: flag } },
+      update: vi.fn(async () => undefined),
+    });
+
+    // -1 at 0 RP posts an Apply Card without mutating store yet, previews minimum 0, and clamps on Apply
+    const minusZeroUi = makeResearchUi(
+      { kiutuAction: { kind: "adjust", change: { mode: "delta", amount: -1 } } },
+      "adj-1",
+    );
+    await startResearch(actor, minusZeroUi, { kiutuStore: store });
+    expect(store.write).not.toHaveBeenCalled();
+    expect(minusZeroUi.postKiutu).toHaveBeenCalledWith("GM adjusts Restoration Points (-1).", {
+      id: "adj-1",
+      op: { kind: "adjust", change: { mode: "delta", amount: -1 } },
+    });
+    const minusZeroFlag = minusZeroUi.postKiutu.mock.calls[0]![1];
+    const minusZeroEntry = kiutuEntryFromMessage(makeFlagMsg(minusZeroFlag))!;
+    expect(minusZeroEntry).not.toBeNull();
+    expect(describeKiutuEntry(store.read(), minusZeroEntry)).toEqual({
+      text: "Restoration Points 0 → 0 (minimum 0).",
+      done: false,
+    });
+    expect(await applyKiutuEntry(store, minusZeroEntry)).toBe(true);
+    expect(store.current().rp).toBe(0);
+    // Idempotent duplicate Apply is a no-op
+    store.write.mockClear();
+    expect(await applyKiutuEntry(store, minusZeroEntry)).toBe(false);
+    expect(store.write).not.toHaveBeenCalled();
+
+    // +1 raises RP from 0 -> 1 after Apply (previous clamped -1 does not carry negative debt)
+    const plusUi = makeResearchUi(
+      { kiutuAction: { kind: "adjust", change: { mode: "delta", amount: 1 } } },
+      "adj-2",
+    );
+    await startResearch(actor, plusUi, { kiutuStore: store });
+    expect(store.current().rp).toBe(0);
+    const plusEntry = kiutuEntryFromMessage(makeFlagMsg(plusUi.postKiutu.mock.calls[0]![1]))!;
+    expect(describeKiutuEntry(store.read(), plusEntry)).toEqual({
+      text: "Restoration Points 0 → 1 (+1).",
+      done: false,
+    });
+    expect(await applyKiutuEntry(store, plusEntry)).toBe(true);
+    expect(store.current().rp).toBe(1);
+    expect(describeKiutuEntry(store.read(), plusEntry)).toEqual({
+      text: "applied (Restoration Points 0 → 1 (+1)).",
+      done: true,
+    });
+
+    // Set 5 posts Apply Card, commits 1 -> 5, and is idempotent on repeat Apply
+    const setUi = makeResearchUi(
+      { kiutuAction: { kind: "adjust", change: { mode: "set", rp: 5 } } },
+      "adj-3",
+    );
+    await startResearch(actor, setUi, { kiutuStore: store });
+    expect(store.current().rp).toBe(1);
+    const setEntry = kiutuEntryFromMessage(makeFlagMsg(setUi.postKiutu.mock.calls[0]![1]))!;
+    expect(describeKiutuEntry(store.read(), setEntry)).toEqual({
+      text: "Restoration Points 1 → 5 (set to 5).",
+      done: false,
+    });
+    expect(await applyKiutuEntry(store, setEntry)).toBe(true);
+    expect(store.current().rp).toBe(5);
+    expect(await applyKiutuEntry(store, setEntry)).toBe(false);
+
+    // -1 lowers 5 -> 4
+    const minusUi = makeResearchUi(
+      { kiutuAction: { kind: "adjust", change: { mode: "delta", amount: -1 } } },
+      "adj-4",
+    );
+    await startResearch(actor, minusUi, { kiutuStore: store });
+    const minusEntry = kiutuEntryFromMessage(makeFlagMsg(minusUi.postKiutu.mock.calls[0]![1]))!;
+    expect(await applyKiutuEntry(store, minusEntry)).toBe(true);
+    expect(store.current().rp).toBe(4);
+
+    // Set negative clamps at 0
+    const setNegUi = makeResearchUi(
+      { kiutuAction: { kind: "adjust", change: { mode: "set", rp: -2 } } },
+      "adj-5",
+    );
+    await startResearch(actor, setNegUi, { kiutuStore: store });
+    const setNegEntry = kiutuEntryFromMessage(makeFlagMsg(setNegUi.postKiutu.mock.calls[0]![1]))!;
+    expect(describeKiutuEntry(store.read(), setNegEntry)).toEqual({
+      text: "Restoration Points 4 → 0 (set to 0, minimum 0).",
+      done: false,
+    });
+    expect(await applyKiutuEntry(store, setNegEntry)).toBe(true);
+    expect(store.current().rp).toBe(0);
+
+    // Non-finite Set warns and posts nothing
+    const badSetUi = makeResearchUi(
+      { kiutuAction: { kind: "adjust", change: { mode: "set", rp: Number.NaN } } },
+      "adj-bad",
+    );
+    await startResearch(actor, badSetUi, { kiutuStore: store });
+    expect(badSetUi.warn).toHaveBeenCalledWith("Enter a valid Restoration Points value.");
+    expect(badSetUi.postKiutu).not.toHaveBeenCalled();
+  });
+
+  it("resets Bloodsalt/Kiutu tracker cleanly through the party store without corrupting subsequent rolls, rerolls, or month transitions", async () => {
+    const { actor } = makePc("pc-1", "Nia");
+    const store = makeStore();
+
+    // Populate Month 1 crit, Bloodsalt research success, advance to Month 2 (+1 bonus active), apply Month 2 crit and +1 adjustment
+    const preOpt = kiutuOption("pre-1", 1, "pc-1");
+    await applyKiutuEntry(
+      store,
+      kiutuEntryFromMessage(makeRollMessage([preOpt, "downtime"], "criticalSuccess", actor))!,
+    );
+    await applyKiutuEntry(
+      store,
+      kiutuEntryFromOperation("pre-bs", {
+        kind: "bloodsalt-research",
+        actorId: "pc-2",
+        actorName: "Tarek",
+        month: 1,
+        degree: "success",
+      }),
+    );
+    await advanceKiutuMonth(store, "pre-nm-2");
+    await applyKiutuEntry(
+      store,
+      kiutuEntryFromMessage(
+        makeRollMessage([kiutuOption("pre-2", 2, "pc-1"), "downtime"], "criticalSuccess", actor),
+      )!,
+    );
+    await applyKiutuEntry(
+      store,
+      kiutuEntryFromMessage({
+        flags: {
+          thousands: {
+            kiutu: { id: "pre-adj", op: { kind: "adjust", change: { mode: "delta", amount: 1 } } },
+          },
+        },
+        update: vi.fn(async () => undefined),
+      })!,
+    );
+    expect(store.current().month).toBe(2);
+    expect(store.current().rp).toBe(3);
+    expect(store.current().bloodsaltResearchSuccesses).toBe(1);
+    expect(isKiutuBonusActive(store.current())).toBe(true);
+    expect(hasNextMonthBonus(store.current())).toBe(true);
+    expect(monthParticipants(store.current())).toHaveLength(1);
+
+    // Trigger Reset via dialog action -> restores Month 1, 0 RP, no active/pending bonus, empty participation and counts
+    const resetUi = makeResearchUi({ kiutuAction: { kind: "reset" } }, "rst-1");
+    await startResearch(actor, resetUi, { kiutuStore: store });
+    expect(resetUi.warn).not.toHaveBeenCalled();
+    expect(store.current().month).toBe(1);
+    expect(store.current().rp).toBe(0);
+    expect(store.current().bloodsaltResearchSuccesses).toBe(0);
+    expect(isKiutuBonusActive(store.current())).toBe(false);
+    expect(hasNextMonthBonus(store.current())).toBe(false);
+    expect(monthParticipants(store.current())).toEqual([]);
+    expect(monthParticipants(store.current(), 1)).toEqual([]);
+    expect(monthParticipants(store.current(), 2)).toEqual([]);
+
+    // Idempotent duplicate resetKiutu with same ID is a no-op
+    store.write.mockClear();
+    expect((await resetKiutu(store, "rst-1")).month).toBe(1);
+    expect(store.write).not.toHaveBeenCalled();
+
+    // Subsequent roll after Reset targets Month 1 with NO +1 circumstance modifier
+    await startResearch(
+      actor,
+      makeResearchUi({ activity: "kiutu", skill: "athletics" }, "post-1"),
+      {
+        kiutuStore: store,
+      },
+    );
+    expect(actor.skills.athletics!.roll).toHaveBeenLastCalledWith({
+      dc: 24,
+      label: "Rebuild Kiutu (Athletics)",
+      traits: ["downtime"],
+      extraRollOptions: [kiutuOption("post-1", 1, "pc-1"), "downtime"],
+    });
+
+    // Applying post-reset Month 1 crit + advancing to Month 2 works cleanly, and rerolling post-reset check updates Month 2 bonus cleanly
+    const postOpt = kiutuOption("post-1", 1, "pc-1");
+    await applyKiutuEntry(
+      store,
+      kiutuEntryFromMessage(makeRollMessage([postOpt, "downtime"], "criticalSuccess", actor))!,
+    );
+    await startResearch(
+      actor,
+      makeResearchUi({ kiutuAction: { kind: "next-month" } }, "post-nm-2"),
+      {
+        kiutuStore: store,
+      },
+    );
+    expect(store.current().month).toBe(2);
+    expect(store.current().rp).toBe(1);
+    expect(isKiutuBonusActive(store.current())).toBe(true);
+
+    // Reroll post-1 from criticalSuccess -> failure
+    await applyKiutuEntry(
+      store,
+      kiutuEntryFromMessage(makeRollMessage([postOpt, "downtime"], "failure", actor))!,
+    );
+    expect(store.current().month).toBe(2);
+    expect(store.current().rp).toBe(0);
+    expect(isKiutuBonusActive(store.current())).toBe(false);
   });
 
   it("blocks a second Bloodsalt/Kiutu activity in the same month across all three activity types, allows other sites, and unlocks on Next Month", async () => {
@@ -1053,6 +1264,208 @@ describe("Rebuild Kiutu Foundry adapter", () => {
     expect(html).toContain("&lt;Alice&gt; (Rebuild Kiutu)");
     expect(html).toContain("Bob (Bloodsalt Research)");
     expect(html).toContain("Cara (Downtime Skip)");
+  });
+
+  it("exposes +1/-1/Set RP and Reset controls in /research, posts GM-whispered Apply Cards, enforces GM-only visibility, and resets persisted state cleanly", async () => {
+    const { actor } = makePc("pc-1", "Nia");
+    let storedKiutu: StoredKiutuState = {};
+    let nextButtonAction = "kiutu-rp-plus";
+    let idSeq = 0;
+    const warn = vi.fn();
+    const dialogConfigs: {
+      content: string;
+      buttons: { action: string; label: string }[];
+    }[] = [];
+    const createdMessages: {
+      speaker: unknown;
+      content: string;
+      whisper?: string[];
+      flags?: Record<string, Record<string, unknown>>;
+    }[] = [];
+    const fields: Record<string, string> = {
+      activity: "kiutu",
+      actor: "0",
+      skill: "athletics",
+      dc: "24",
+      kiutuSetRp: "5",
+    };
+    const wait = vi.fn(
+      async (config: {
+        content: string;
+        buttons: {
+          action: string;
+          label: string;
+          callback: (
+            e: unknown,
+            b: { form: { elements: { namedItem(n: string): { value: string } | null } } },
+          ) => unknown;
+        }[];
+      }) => {
+        dialogConfigs.push({
+          content: config.content,
+          buttons: config.buttons.map(({ action, label }) => ({ action, label })),
+        });
+        const button = config.buttons.find((b) => b.action === nextButtonAction);
+        expect(button).toBeDefined();
+        return button!.callback(null, {
+          form: {
+            elements: { namedItem: (name: string) => ({ value: fields[name] ?? "" }) },
+          },
+        });
+      },
+    );
+    const set = vi.fn(async (_scope: string, key: string, value: unknown) => {
+      if (key === KIUTU_STATE_KEY) storedKiutu = structuredClone(value as StoredKiutuState);
+    });
+    const escapeHTML = vi.fn((s: string) =>
+      s
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;"),
+    );
+
+    vi.stubGlobal("game", {
+      user: { isGM: true, character: null },
+      actors: [actor],
+      settings: {
+        register: vi.fn(),
+        get: (_scope: string, key: string) => (key === KIUTU_STATE_KEY ? storedKiutu : undefined),
+        set,
+      },
+      modules: { get: () => ({}) },
+    });
+    vi.stubGlobal("canvas", { tokens: { controlled: [] } });
+    vi.stubGlobal("ui", { notifications: { warn } });
+    vi.stubGlobal("ChatMessage", {
+      create: vi.fn(async (data: (typeof createdMessages)[number]) => {
+        createdMessages.push(data);
+        return data;
+      }),
+      getSpeaker: (opts: { alias?: string }) => ({ alias: opts.alias }),
+      getWhisperRecipients: vi.fn((role: string) =>
+        role === "GM" ? [{ id: "gm-1" }, { id: "gm-2" }] : [],
+      ),
+    });
+    vi.stubGlobal("foundry", {
+      utils: { randomID: () => `adj-id-${++idSeq}`, escapeHTML },
+      applications: { api: { DialogV2: { wait } } },
+    });
+    vi.stubGlobal("document", { createElement: createFakeEl });
+
+    // 1. Clicking -1 RP at 0 RP posts a GM-whispered Apply Card without mutating storedKiutu yet
+    nextButtonAction = "kiutu-rp-minus";
+    await research(actor, { activity: "kiutu" });
+    expect(dialogConfigs[0]!.content).toContain('name="kiutuSetRp"');
+    expect(dialogConfigs[0]!.buttons.map((b) => b.action)).toEqual(
+      expect.arrayContaining([
+        "research",
+        "next-month",
+        "kiutu-rp-plus",
+        "kiutu-rp-minus",
+        "kiutu-rp-set",
+        "kiutu-reset",
+      ]),
+    );
+    expect(set).not.toHaveBeenCalled();
+    expect(createdMessages).toHaveLength(1);
+    expect(createdMessages[0]!.whisper).toEqual(["gm-1", "gm-2"]);
+    expect(createdMessages[0]!.content).toBe("<p>GM adjusts Restoration Points (-1).</p>");
+    expect(escapeHTML).toHaveBeenCalledWith("GM adjusts Restoration Points (-1).");
+
+    const minusMsg: MessageLike = {
+      flags: createdMessages[0]!.flags ?? {},
+      update: vi.fn(async () => undefined),
+    };
+    // Never visible to players (defense in depth even if renderKiutuCard is called as non-GM)
+    const playerHtml = createFakeEl("div");
+    renderKiutuCard(minusMsg, playerHtml as unknown as HTMLElement, false);
+    expect(playerHtml.children).toHaveLength(0);
+
+    // GM sees preview + Apply button; clicking Apply commits clamped 0 RP and touches message
+    const gmMinusHtml = createFakeEl("div");
+    renderKiutuCard(minusMsg, gmMinusHtml as unknown as HTMLElement, true);
+    expect(gmMinusHtml.children).toHaveLength(1);
+    expect(gmMinusHtml.children[0]!.children[0]!.textContent).toBe(
+      "Rebuild Kiutu: Restoration Points 0 → 0 (minimum 0).",
+    );
+    await gmMinusHtml.children[0]!.children[1]!.click();
+    expect(storedKiutu.rp).toBe(0);
+    expect(minusMsg.update).toHaveBeenCalledWith(
+      expect.objectContaining({ "flags.thousands.appliedAt": expect.any(Number) }),
+    );
+    // Re-rendering after Apply hides Apply button and duplicate apply is a no-op
+    const doneMinusHtml = createFakeEl("div");
+    renderKiutuCard(minusMsg, doneMinusHtml as unknown as HTMLElement, true);
+    expect(doneMinusHtml.children[0]!.children.map((c) => c.tag)).toEqual(["p"]);
+    expect(doneMinusHtml.children[0]!.children[0]!.textContent).toContain("applied (");
+
+    // 2. Clicking +1 RP posts GM-whispered Apply Card; applying raises RP 0 -> 1
+    nextButtonAction = "kiutu-rp-plus";
+    await research(actor, { activity: "kiutu" });
+    expect(createdMessages).toHaveLength(2);
+    expect(createdMessages[1]!.whisper).toEqual(["gm-1", "gm-2"]);
+    expect(storedKiutu.rp).toBe(0);
+    const plusMsg: MessageLike = {
+      flags: createdMessages[1]!.flags ?? {},
+      update: vi.fn(async () => undefined),
+    };
+    const gmPlusHtml = createFakeEl("div");
+    renderKiutuCard(plusMsg, gmPlusHtml as unknown as HTMLElement, true);
+    await gmPlusHtml.children[0]!.children[1]!.click();
+    expect(storedKiutu.rp).toBe(1);
+    // Clicking Apply a second time does not double-count RP
+    set.mockClear();
+    await gmPlusHtml.children[0]!.children[1]!.click();
+    expect(set).not.toHaveBeenCalled();
+    expect(storedKiutu.rp).toBe(1);
+
+    // 3. Clicking Set RP with value "5" posts GM-whispered Apply Card; applying sets RP to 5
+    fields.kiutuSetRp = "5";
+    nextButtonAction = "kiutu-rp-set";
+    await research(actor, { activity: "kiutu" });
+    expect(createdMessages).toHaveLength(3);
+    expect(createdMessages[2]!.whisper).toEqual(["gm-1", "gm-2"]);
+    expect(createdMessages[2]!.content).toBe("<p>GM sets Restoration Points to 5.</p>");
+    const setMsg: MessageLike = {
+      flags: createdMessages[2]!.flags ?? {},
+      update: vi.fn(async () => undefined),
+    };
+    const gmSetHtml = createFakeEl("div");
+    renderKiutuCard(setMsg, gmSetHtml as unknown as HTMLElement, true);
+    await gmSetHtml.children[0]!.children[1]!.click();
+    expect(storedKiutu.rp).toBe(5);
+
+    // Empty Set RP input warns and posts no card
+    fields.kiutuSetRp = "";
+    nextButtonAction = "kiutu-rp-set";
+    await research(actor, { activity: "kiutu" });
+    expect(warn).toHaveBeenCalledWith("Enter a valid Restoration Points value.");
+    expect(createdMessages).toHaveLength(3);
+
+    // 4. Advance to Month 2, then click Reset -> restores Month 1, 0 RP, empty state/counts
+    nextButtonAction = "next-month";
+    await research(actor, { activity: "kiutu" });
+    expect(storedKiutu.month).toBe(2);
+
+    nextButtonAction = "kiutu-reset";
+    await research(actor, { activity: "kiutu" });
+    expect(storedKiutu.month).toBe(1);
+    expect(storedKiutu.rp).toBe(0);
+    expect(storedKiutu.critsByMonth).toEqual({});
+    expect(storedKiutu.participation).toEqual({});
+    expect(storedKiutu.bloodsaltResearchSuccesses).toBe(0);
+
+    // Subsequent Rebuild Kiutu roll after Reset runs cleanly at Month 1
+    nextButtonAction = "research";
+    await research(actor, { activity: "kiutu" });
+    expect(actor.skills.athletics!.roll).toHaveBeenCalledWith(
+      expect.objectContaining({
+        dc: 24,
+        traits: ["downtime"],
+        extraRollOptions: [expect.stringMatching(/^thousands:kiutu:[^:]+:1:pc-1$/), "downtime"],
+      }),
+    );
   });
 
   it("wires Rebuild Kiutu Downtime Skip cards, Bloodsalt Practical Research sync & rerolls, and cross-activity monthly lock through the Foundry adapter", async () => {
