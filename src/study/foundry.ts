@@ -78,6 +78,7 @@ declare const Hooks: { on(hook: string, callback: Hook): number };
 declare const ChatMessage: {
   create(data: object): Promise<unknown>;
   getSpeaker(options: { actor?: unknown; alias?: string }): object;
+  getWhisperRecipients(name: string): { id: string }[];
 };
 declare const game: {
   user: {
@@ -170,6 +171,7 @@ export function renderKiutuStatus(rawState?: Partial<KiutuState>): string {
     ...(status.warning ? [`<p class="thousands-kiutu-warning">${esc(status.warning)}</p>`] : []),
     `<p>+1 circumstance bonus: ${esc(bonusText)}</p>`,
     `<p>Participated this month: ${participantsText}</p>`,
+    `<label class="thousands-kiutu-set">Set RP <input type="number" name="kiutuSetRp" value="${state.rp}" min="0" step="1"></label>`,
     `</section>`,
   ].join("");
 }
@@ -424,6 +426,42 @@ const foundryUi: StudyUi & ResearchUi & PromoteUi = {
             kiutuAction: { kind: "next-month" },
           }),
         },
+        {
+          action: "kiutu-rp-plus",
+          label: "+1 RP",
+          callback: (): ResearchPick => ({
+            actor: actors[0]!,
+            kiutuAction: { kind: "adjust", change: { mode: "delta", amount: 1 } },
+          }),
+        },
+        {
+          action: "kiutu-rp-minus",
+          label: "-1 RP",
+          callback: (): ResearchPick => ({
+            actor: actors[0]!,
+            kiutuAction: { kind: "adjust", change: { mode: "delta", amount: -1 } },
+          }),
+        },
+        {
+          action: "kiutu-rp-set",
+          label: "Set RP",
+          callback: (_event: unknown, b: PickButton): ResearchPick => {
+            const raw = val(b, "kiutuSetRp").trim();
+            const rp = raw === "" ? Number.NaN : Number(raw);
+            return {
+              actor: actors[0]!,
+              kiutuAction: { kind: "adjust", change: { mode: "set", rp } },
+            };
+          },
+        },
+        {
+          action: "kiutu-reset",
+          label: "Reset",
+          callback: (): ResearchPick => ({
+            actor: actors[0]!,
+            kiutuAction: { kind: "reset" },
+          }),
+        },
       ],
       rejectClose: false,
     });
@@ -539,6 +577,13 @@ const foundryUi: StudyUi & ResearchUi & PromoteUi = {
       flags: { [MODULE_ID]: { research: data } },
     });
   },
+  postKiutu: (text, data) =>
+    ChatMessage.create({
+      speaker: ChatMessage.getSpeaker({ alias: "Rebuild Kiutu" }),
+      content: `<p>${foundry.utils.escapeHTML(text)}</p>`,
+      whisper: ChatMessage.getWhisperRecipients("GM").map((u) => u.id),
+      flags: { [MODULE_ID]: { kiutu: data } },
+    }),
   circumstance: (label, value, slug = "research-site") =>
     new game.pf2e!.Modifier!({
       slug,
@@ -780,6 +825,7 @@ export function renderKiutuCard(
 ): void {
   const entry = kiutuEntryFromMessage(message);
   if (!entry) return;
+  if (entry.op.kind === "adjust" && !isGM) return;
   const { text, done } = describeKiutuEntry(store.read(), entry);
   const card = document.createElement("div");
   card.className = "thousands-study thousands-kiutu";

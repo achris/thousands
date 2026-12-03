@@ -77,7 +77,24 @@ export function kiutuOpKey(op: KiutuOperation): string {
       return `bloodsalt-research:${op.actorId}:${op.month}:${op.degree}`;
     case "next-month":
       return "next-month";
+    case "adjust":
+      return op.change.mode === "delta"
+        ? `adjust:delta:${Number.isFinite(op.change.amount) ? Math.trunc(op.change.amount) : 0}`
+        : `adjust:set:${Number.isFinite(op.change.rp) ? Math.floor(op.change.rp) : 0}`;
+    case "reset":
+      return "reset";
   }
+}
+
+function isValidKiutuFlagOp(op: unknown): op is KiutuOperation {
+  if (!op || typeof op !== "object" || !("kind" in op)) return false;
+  const candidate = op as KiutuOperation;
+  if (candidate.kind === "check") return true;
+  if (candidate.kind === "adjust" && candidate.change && typeof candidate.change === "object") {
+    if (candidate.change.mode === "delta") return Number.isFinite(candidate.change.amount);
+    if (candidate.change.mode === "set") return Number.isFinite(candidate.change.rp);
+  }
+  return false;
 }
 
 export function kiutuEntryFromOperation(id: string, op: KiutuOperation): KiutuEntry {
@@ -87,7 +104,7 @@ export function kiutuEntryFromOperation(id: string, op: KiutuOperation): KiutuEn
 /** Extracts a Rebuild Kiutu entry from a PF2e roll message or module flag. */
 export function kiutuEntryFromMessage(message: MessageLike): KiutuEntry | null {
   const flag = message.flags[MODULE_ID]?.kiutu as KiutuFlag | undefined;
-  if (flag && typeof flag.id === "string" && flag.op && flag.op.kind === "check") {
+  if (flag && typeof flag.id === "string" && isValidKiutuFlagOp(flag.op)) {
     return { id: flag.id, key: kiutuOpKey(flag.op), op: flag.op };
   }
   const ctx = message.flags.pf2e?.context as
@@ -150,6 +167,13 @@ export async function applyKiutuEntry(store: KiutuStore, entry: KiutuEntry): Pro
 /** Advances the Bloodsalt/Kiutu downtime month via deterministic history replay. */
 export async function advanceKiutuMonth(store: KiutuStore, id: string): Promise<KiutuState> {
   const op: KiutuOperation = { kind: "next-month" };
+  await applyKiutuEntry(store, { id, key: kiutuOpKey(op), op });
+  return normalizeKiutuState(store.read());
+}
+
+/** Resets the Bloodsalt/Kiutu tracker to Month 1 / 0 RP via deterministic history replay. */
+export async function resetKiutu(store: KiutuStore, id: string): Promise<KiutuState> {
+  const op: KiutuOperation = { kind: "reset" };
   await applyKiutuEntry(store, { id, key: kiutuOpKey(op), op });
   return normalizeKiutuState(store.read());
 }
