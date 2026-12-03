@@ -14,6 +14,7 @@ import {
   applyStudyOutcome,
   autoAdvanceOnLevelUp,
   evenLevelsCrossed,
+  normalizeKiutuState,
   researchDegree,
   resolveStarOnLevelUp,
   siteTally,
@@ -27,6 +28,7 @@ import {
   type SiteResult,
   type StudentId,
 } from "../rules/index.js";
+import { applyKiutuEntry, kiutuEntryFromOperation, type KiutuStore } from "./kiutu.js";
 
 export type AppliedDegree = DegreeOfSuccess | "skipped" | "starred" | "auto";
 
@@ -44,7 +46,7 @@ export interface AppliedRecord extends SiteResult {
 export type StudyFlags = {
   /** A pending Study skip; Practical Research neither honors nor clears it. */
   skipNext?: boolean;
-  /** A pending downtime skip from a research site, which blocks Study and Practical Research. */
+  /** A pending downtime skip from a research site, which blocks Study, Practical Research, and Rebuild Kiutu. */
   skipDowntime?: boolean;
   cramFatigue?: boolean;
   autoLevels?: number[];
@@ -54,6 +56,8 @@ export type StudyFlags = {
 export type ItemLike = { id: string; system: { slug?: string | null } };
 
 export interface ActorLike {
+  id?: string;
+  name?: string;
   type?: string;
   level: number;
   items: Iterable<ItemLike>;
@@ -124,7 +128,7 @@ export type StudyActivity = "study" | "cram" | "practical-research";
 /** One Study, Cram, Practical Research, Cram-fatigue, star-resolution, auto-advance, or skipped entry from a chat message. */
 export interface StudyEntry {
   id: string;
-  activity: StudyActivity | "fatigue";
+  activity: StudyActivity | "fatigue" | "kiutu";
   kind?: BranchKind;
   degree: AppliedDegree;
   fromLevel?: number;
@@ -135,6 +139,8 @@ export interface StudyEntry {
   site?: ResearchSiteId;
   /** False when a site needs telepathy and the researcher lacks it. */
   telepathy?: boolean;
+  /** Bloodsalt/Kiutu downtime month captured when the check or skip was initiated. */
+  month?: number;
 }
 
 /** Chat-card lines for a result at a Practical Research site. */
@@ -180,18 +186,21 @@ export function planStudy(
     ...(state.flags.autoLevels ? { autoLevels: state.flags.autoLevels } : {}),
   };
   if (entry.degree === "skipped") {
-    // A research skip card spends only the downtime skip; a Study or Cram one spends both.
-    const research = entry.activity === "practical-research";
+    // A research or Rebuild Kiutu skip card spends only the downtime skip; Study/Cram spends both.
+    const downtimeOnly = entry.activity === "practical-research" || entry.activity === "kiutu";
     return {
       record: { degree: "skipped" as const, delta: 0, star: false, skip: false },
       feats: [] as PF2eFeatSource[],
       flags: {
         ...auto,
-        ...(research || skipDowntime !== undefined ? { skipDowntime: false } : {}),
-        skipNext: research && skipNext,
+        ...(downtimeOnly || skipDowntime !== undefined ? { skipDowntime: false } : {}),
+        skipNext: downtimeOnly && skipNext,
         cramFatigue,
       },
-      summary: "this opportunity is skipped and the pending skip is cleared.",
+      summary:
+        entry.activity === "kiutu"
+          ? "this Rebuild Kiutu opportunity is skipped and the pending Downtime Skip is cleared."
+          : "this opportunity is skipped and the pending skip is cleared.",
     };
   }
   if (entry.activity === "fatigue") {
@@ -202,6 +211,9 @@ export function planStudy(
       flags: { ...auto, skipNext, cramFatigue },
       summary: failed ? "fatigued for the day after Cram." : "avoids Cram fatigue for the day.",
     };
+  }
+  if (entry.activity === "kiutu") {
+    throw new Error("Unsupported Rebuild Kiutu study entry.");
   }
   const branch = entry.kind && state.branches[entry.kind];
   if (!entry.kind || !branch) throw new Error(`The character has no ${entry.kind} branch feat.`);
@@ -312,7 +324,11 @@ const conditionValue = (actor: ActorLike, slug: "doomed" | "drained") =>
   actor.getCondition?.(slug)?.value ?? 0;
 
 /** Applies an entry once; a different result for the same entry (a reroll) replaces the old one. */
-export async function applyStudy(actor: ActorLike, entry: StudyEntry): Promise<boolean> {
+export async function applyStudy(
+  actor: ActorLike,
+  entry: StudyEntry,
+  kiutuStore?: KiutuStore,
+): Promise<boolean> {
   let state = readState(actor);
   const previous = state.flags.applied?.[entry.id];
   if (previous?.degree === entry.degree) return false;
@@ -373,5 +389,38 @@ export async function applyStudy(actor: ActorLike, entry: StudyEntry): Promise<b
   if (sources.length > 0) await actor.createEmbeddedDocuments("Item", sources);
   const applied = { ...state.flags.applied, [entry.id]: record };
   await actor.setFlag(MODULE_ID, "study", { ...flags, applied });
+  if (kiutuStore) {
+    const isDowntimeSkip =
+      entry.degree === "skipped" &&
+      (entry.activity === "kiutu" ||
+        (entry.activity === "practical-research" &&
+          (entry.site === "bloodsalt" || entry.month !== undefined)));
+    const isBloodsaltResearch =
+      entry.activity === "practical-research" &&
+      entry.site === "bloodsalt" &&
+      record.result !== undefined;
+    if (isDowntimeSkip || isBloodsaltResearch) {
+      const stored = kiutuStore.read();
+      const existingOp = stored.history?.find((r) => r.id === entry.id)?.op;
+      const existingMonth = existingOp && "month" in existingOp ? existingOp.month : undefined;
+      const month = entry.month ?? existingMonth ?? normalizeKiutuState(stored).month;
+      const actorId = actor.id ?? actor.name ?? "unknown";
+      const op = isDowntimeSkip
+        ? ({
+            kind: "downtime-skip",
+            actorId,
+            ...(actor.name ? { actorName: actor.name } : {}),
+            month,
+          } as const)
+        : ({
+            kind: "bloodsalt-research",
+            actorId,
+            ...(actor.name ? { actorName: actor.name } : {}),
+            month,
+            degree: record.result!,
+          } as const);
+      await applyKiutuEntry(kiutuStore, kiutuEntryFromOperation(entry.id, op));
+    }
+  }
   return true;
 }

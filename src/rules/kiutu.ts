@@ -16,6 +16,12 @@ export const isKiutuSkill = (value: unknown): value is KiutuSkill =>
 /** Activity types that consume a character's shared Bloodsalt monthly downtime slot. */
 export type KiutuParticipationActivity = "kiutu" | "bloodsalt-research" | "downtime-skip";
 
+export const KIUTU_ACTIVITY_LABELS: Record<KiutuParticipationActivity, string> = {
+  kiutu: "Rebuild Kiutu",
+  "bloodsalt-research": "Bloodsalt Research",
+  "downtime-skip": "Downtime Skip",
+};
+
 export interface KiutuParticipant {
   actorId: string;
   actorName?: string;
@@ -36,12 +42,27 @@ export interface KiutuState {
   critsByMonth: Record<number, number>;
   /** Per-month actor participation keyed by month number, then actor ID. */
   participation: Record<number, Record<string, KiutuParticipant>>;
+  /** Count of applied Bloodsalt Practical Research successes and critical successes (for Chapter 2 XP). */
+  bloodsaltResearchSuccesses: number;
 }
 
 /** Mutating operations replayed chronologically from base state. */
 export type KiutuOperation =
   | {
       kind: "check";
+      actorId: string;
+      actorName?: string;
+      month: number;
+      degree: DegreeOfSuccess;
+    }
+  | {
+      kind: "downtime-skip";
+      actorId: string;
+      actorName?: string;
+      month: number;
+    }
+  | {
+      kind: "bloodsalt-research";
       actorId: string;
       actorName?: string;
       month: number;
@@ -105,7 +126,13 @@ export function normalizeKiutuState(raw?: Partial<KiutuState>): KiutuState {
       if (Object.keys(bucket).length > 0) participation[m] = bucket;
     }
   }
-  return { month, rp, critsByMonth, participation };
+  const bloodsaltResearchSuccesses =
+    typeof raw?.bloodsaltResearchSuccesses === "number" &&
+    Number.isFinite(raw.bloodsaltResearchSuccesses) &&
+    raw.bloodsaltResearchSuccesses > 0
+      ? Math.floor(raw.bloodsaltResearchSuccesses)
+      : 0;
+  return { month, rp, critsByMonth, participation, bloodsaltResearchSuccesses };
 }
 
 const CHECK_RP_DELTA: Record<DegreeOfSuccess, number> = {
@@ -114,6 +141,26 @@ const CHECK_RP_DELTA: Record<DegreeOfSuccess, number> = {
   failure: 0,
   criticalFailure: -1,
 };
+
+function recordParticipation(
+  state: KiutuState,
+  month: number,
+  actorId: string,
+  activity: KiutuParticipationActivity,
+  actorName?: string,
+): Record<number, Record<string, KiutuParticipant>> {
+  return {
+    ...state.participation,
+    [month]: {
+      ...state.participation[month],
+      [actorId]: {
+        actorId,
+        ...(actorName ? { actorName } : {}),
+        activity,
+      },
+    },
+  };
+}
 
 export function planKiutu(rawState: Partial<KiutuState>, op: KiutuOperation): KiutuPlan {
   const state = normalizeKiutuState(rawState);
@@ -135,6 +182,47 @@ export function planKiutu(rawState: Partial<KiutuState>, op: KiutuOperation): Ki
       summary: `${baseLabel}${bonusNote}.`,
     };
   }
+  if (op.kind === "downtime-skip") {
+    const participation = recordParticipation(
+      state,
+      op.month,
+      op.actorId,
+      "downtime-skip",
+      op.actorName,
+    );
+    return {
+      nextState: { ...state, participation },
+      rpBefore: state.rp,
+      rpAfter: state.rp,
+      delta: 0,
+      grantsNextMonthBonus: false,
+      summary: "Downtime Skip applied; monthly slot used.",
+    };
+  }
+  if (op.kind === "bloodsalt-research") {
+    const succeeded = op.degree === "success" || op.degree === "criticalSuccess";
+    const participation = recordParticipation(
+      state,
+      op.month,
+      op.actorId,
+      "bloodsalt-research",
+      op.actorName,
+    );
+    return {
+      nextState: {
+        ...state,
+        participation,
+        bloodsaltResearchSuccesses: state.bloodsaltResearchSuccesses + (succeeded ? 1 : 0),
+      },
+      rpBefore: state.rp,
+      rpAfter: state.rp,
+      delta: 0,
+      grantsNextMonthBonus: false,
+      summary: succeeded
+        ? "Bloodsalt Practical Research recorded (+1 research success)."
+        : "Bloodsalt Practical Research recorded.",
+    };
+  }
   const rpBefore = state.rp;
   const rawDelta = CHECK_RP_DELTA[op.degree];
   const rpAfter = Math.max(0, rpBefore + rawDelta);
@@ -144,17 +232,7 @@ export function planKiutu(rawState: Partial<KiutuState>, op: KiutuOperation): Ki
   if (grantsNextMonthBonus) {
     critsByMonth[op.month] = (critsByMonth[op.month] ?? 0) + 1;
   }
-  const participation: Record<number, Record<string, KiutuParticipant>> = {
-    ...state.participation,
-    [op.month]: {
-      ...state.participation[op.month],
-      [op.actorId]: {
-        actorId: op.actorId,
-        ...(op.actorName ? { actorName: op.actorName } : {}),
-        activity: "kiutu",
-      },
-    },
-  };
+  const participation = recordParticipation(state, op.month, op.actorId, "kiutu", op.actorName);
   const nextState: KiutuState = { ...state, rp: rpAfter, critsByMonth, participation };
   const summary = formatCheckSummary(op.degree, rpBefore, rpAfter);
   return { nextState, rpBefore, rpAfter, delta, grantsNextMonthBonus, summary };
@@ -215,6 +293,17 @@ export function monthParticipants(
   const state = normalizeKiutuState(rawState);
   const target = month ?? state.month;
   return Object.values(state.participation[target] ?? {});
+}
+
+/** Existing participation record for `actorId` in `month` (defaulting to the current month), or null if slot is open. */
+export function actorParticipation(
+  rawState: Partial<KiutuState>,
+  actorId: string,
+  month?: number,
+): KiutuParticipant | null {
+  const state = normalizeKiutuState(rawState);
+  const target = month ?? state.month;
+  return state.participation[target]?.[actorId] ?? null;
 }
 
 /** Replays Rebuild Kiutu operations chronologically from `base` so rerolls cleanly replace earlier results. */

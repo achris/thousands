@@ -4,6 +4,7 @@ import {
   AUTO_ADVANCE_MAX_CAP,
   BRANCHES,
   CRAM_FLAT_DC,
+  KIUTU_ACTIVITY_LABELS,
   KIUTU_DC,
   KIUTU_MONTHS,
   KIUTU_SKILLS,
@@ -21,7 +22,6 @@ import {
   resolveStarOnLevelUp,
   type BranchKind,
   type DegreeOfSuccess,
-  type KiutuParticipationActivity,
   type KiutuState,
 } from "../rules/index.js";
 import {
@@ -134,12 +134,6 @@ export const worldKiutuStore: KiutuStore = {
     return raw && typeof raw === "object" ? (raw as StoredKiutuState) : {};
   },
   write: (state) => game.settings.set(MODULE_ID, KIUTU_STATE_KEY, state),
-};
-
-const KIUTU_ACTIVITY_LABELS: Record<KiutuParticipationActivity, string> = {
-  kiutu: "Rebuild Kiutu",
-  "bloodsalt-research": "Bloodsalt Research",
-  "downtime-skip": "Downtime Skip",
 };
 
 /** Renders the GM-only Bloodsalt/Kiutu status section inside the `/research` dialog. */
@@ -515,11 +509,20 @@ const foundryUi: StudyUi & ResearchUi & PromoteUi = {
       flags: { [MODULE_ID]: { promote: data } },
     });
   },
-  postSkip: (actor, id, activity) =>
+  postSkip: (actor, id, activity, month) =>
     ChatMessage.create({
       speaker: ChatMessage.getSpeaker({ actor }),
-      content: `<p>${foundry.utils.escapeHTML(actor.name)} must skip this opportunity after a critical failure.</p>`,
-      flags: { [MODULE_ID]: { skip: id, ...(activity ? { skipActivity: activity } : {}) } },
+      content:
+        activity === "kiutu"
+          ? `<p>${foundry.utils.escapeHTML(actor.name)} must skip this Rebuild Kiutu opportunity after a critical failure.</p>`
+          : `<p>${foundry.utils.escapeHTML(actor.name)} must skip this opportunity after a critical failure.</p>`,
+      flags: {
+        [MODULE_ID]: {
+          skip: id,
+          ...(activity ? { skipActivity: activity } : {}),
+          ...(month !== undefined ? { skipMonth: month } : {}),
+        },
+      },
     }),
   postResearch: (actor, data) => {
     const branchId = readState(actor).branches[data.kind]?.id;
@@ -705,20 +708,27 @@ export async function promptCramFatigue(actor: StudyActor): Promise<void> {
 }
 
 /** Adds the academia result, and for the GM an Apply button, to a rendered Study message. */
-function renderStudyCard(message: MessageLike, html: HTMLElement, isGM: boolean): void {
+function renderStudyCard(
+  message: MessageLike,
+  html: HTMLElement,
+  isGM: boolean,
+  kiutuStore: KiutuStore = worldKiutuStore,
+): void {
   const entry = entryFromMessage(message);
   const actor = message.actor;
   if (!entry || !actor) return;
   const { text, done } = describeEntry(actor, entry);
   const card = document.createElement("div");
-  card.className = "thousands-study";
-  card.append(Object.assign(document.createElement("p"), { textContent: `Academia: ${text}` }));
+  const isKiutuSkip = entry.activity === "kiutu" && entry.degree === "skipped";
+  card.className = isKiutuSkip ? "thousands-study thousands-kiutu" : "thousands-study";
+  const prefix = isKiutuSkip ? "Rebuild Kiutu" : "Academia";
+  card.append(Object.assign(document.createElement("p"), { textContent: `${prefix}: ${text}` }));
   if (isGM && !done) {
     const button = Object.assign(document.createElement("button"), { textContent: "Apply" });
     button.type = "button";
     button.addEventListener("click", async () => {
       button.disabled = true;
-      await applyStudy(actor, entry);
+      await applyStudy(actor, entry, kiutuStore);
       // Touching the message re-renders the card for everyone.
       await message.update({ [`flags.${MODULE_ID}.appliedAt`]: Date.now() });
     });

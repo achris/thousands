@@ -3,6 +3,7 @@ import { isResearchSiteId, type BranchKind, type DegreeOfSuccess } from "../rule
 import { planStudy, readState, siteNotes, type ActorLike, type StudyEntry } from "./academia.js";
 import {
   RESEARCH_NOTE_PREFIX,
+  parseKiutuMonthOption,
   parseResearchSiteOption,
   parseStudyOption,
   type ResearchFlag,
@@ -39,8 +40,24 @@ export function entryFromMessage(message: MessageLike): StudyEntry | null {
   const mod = message.flags[MODULE_ID];
   const skip = mod?.skip;
   if (typeof skip === "string") {
-    const activity = mod?.skipActivity === "practical-research" ? "practical-research" : "study";
-    return { id: skip, activity, degree: "skipped" };
+    const activity =
+      mod?.skipActivity === "kiutu"
+        ? "kiutu"
+        : mod?.skipActivity === "practical-research"
+          ? "practical-research"
+          : "study";
+    const month =
+      typeof mod?.skipMonth === "number" && Number.isInteger(mod.skipMonth) && mod.skipMonth >= 1
+        ? mod.skipMonth
+        : undefined;
+    const site = isResearchSiteId(mod?.skipSite) ? mod.skipSite : undefined;
+    return {
+      id: skip,
+      activity,
+      degree: "skipped",
+      ...(site ? { site } : {}),
+      ...(month !== undefined ? { month } : {}),
+    };
   }
   const star = mod?.star as StarFlag | undefined;
   if (
@@ -77,6 +94,10 @@ export function entryFromMessage(message: MessageLike): StudyEntry | null {
     DEGREES.has(research.degree)
   ) {
     const note = typeof research.note === "string" ? research.note.trim() : "";
+    const month =
+      typeof research.month === "number" && Number.isInteger(research.month) && research.month >= 1
+        ? research.month
+        : undefined;
     return {
       id: research.id,
       activity: "practical-research",
@@ -84,6 +105,7 @@ export function entryFromMessage(message: MessageLike): StudyEntry | null {
       degree: research.degree,
       ...(isResearchSiteId(research.site) ? { site: research.site } : {}),
       ...(research.telepathy === false ? { telepathy: false } : {}),
+      ...(month !== undefined ? { month } : {}),
       ...(note ? { note } : {}),
     };
   }
@@ -101,7 +123,14 @@ export function entryFromMessage(message: MessageLike): StudyEntry | null {
     ?.slice(RESEARCH_NOTE_PREFIX.length);
   const note = rawNote ? decodeURIComponent(rawNote) : undefined;
   const site = options?.map(parseResearchSiteOption).find((s) => s !== null);
-  return { ...parsed, ...site, degree: context.outcome, ...(note ? { note } : {}) };
+  const month = options?.map(parseKiutuMonthOption).find((m) => m !== null) ?? undefined;
+  return {
+    ...parsed,
+    ...site,
+    degree: context.outcome,
+    ...(month !== undefined ? { month } : {}),
+    ...(note ? { note } : {}),
+  };
 }
 
 /** The line shown on the card, and whether this exact result is already applied. */
@@ -109,6 +138,15 @@ export function describeEntry(actor: ActorLike, entry: StudyEntry) {
   const state = readState(actor);
   const previous = state.flags.applied?.[entry.id];
   if (previous?.degree === entry.degree) {
+    if (previous.degree === "skipped") {
+      return {
+        text:
+          entry.activity === "kiutu"
+            ? "applied (Rebuild Kiutu opportunity skipped; Downtime Skip cleared)."
+            : "applied (opportunity skipped).",
+        done: true,
+      };
+    }
     if (entry.activity === "fatigue") {
       const failed = previous.degree === "failure" || previous.degree === "criticalFailure";
       return { text: failed ? "applied (fatigued)." : "applied (no fatigue).", done: true };
