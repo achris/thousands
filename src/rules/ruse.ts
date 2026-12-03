@@ -1,3 +1,4 @@
+import { PF2E_SCHEMA_VERSION } from "../constants.js";
 import type { DegreeOfSuccess } from "./study.js";
 
 /** Default DC for Combat Ruse checks during Worknesh's Challenge (Book 4 pp. 24–25). */
@@ -211,5 +212,102 @@ export function planRuse(state: RuseState, op: RuseOperation): RuseOutcome {
     nextPoints: 0,
     delta: -previousPoints,
     summary,
+  };
+}
+
+/** Slug for the dynamically created Chapter 3 isolated counter-badge PF2e effect (ADR-0005). */
+export const RUSE_EFFECT_SLUG = "effect-worknesh-combat-ruse";
+export const RUSE_EFFECT_MIN_VALUE = 1;
+export const RUSE_EFFECT_MAX_VALUE = 4;
+
+/** Verified PF2e 8.7.0 compendium UUIDs in `pf2e.conditionitems` for Worknesh's Combat Ruse debuff. */
+export const PF2E_CONDITION_UUIDS = {
+  clumsy: "Compendium.pf2e.conditionitems.Item.i3OJZU2nk64Df3xm",
+  enfeebled: "Compendium.pf2e.conditionitems.Item.MIRkyAjyBeXivMa7",
+} as const;
+
+export type RuseConditionValue = 0 | 1 | 2 | 3 | 4;
+export type RuseEffectBadgeValue = 1 | 2 | 3 | 4;
+
+export interface WorkneshRuseGrantRule {
+  key: "GrantItem";
+  uuid: (typeof PF2E_CONDITION_UUIDS)[keyof typeof PF2E_CONDITION_UUIDS];
+  inMemoryOnly: true;
+  onDeleteActions: { grantee: "restrict" };
+  alterations: [{ mode: "override"; property: "badge-value"; value: "@item.badge.value" }];
+}
+
+export interface WorkneshRuseEffectSource {
+  name: string;
+  type: "effect";
+  img: string;
+  effects: [];
+  system: {
+    slug: typeof RUSE_EFFECT_SLUG;
+    _migration: { version: number; previous: null };
+    description: { value: string };
+    level: { value: number };
+    traits: { value: string[] };
+    duration: { expiry: null; sustained: false; unit: "unlimited"; value: -1 };
+    start: { initiative: null; value: 0 };
+    tokenIcon: { show: true };
+    badge: {
+      type: "counter";
+      value: RuseEffectBadgeValue;
+      min: typeof RUSE_EFFECT_MIN_VALUE;
+      max: typeof RUSE_EFFECT_MAX_VALUE;
+    };
+    rules: [WorkneshRuseGrantRule, WorkneshRuseGrantRule];
+  };
+}
+
+/**
+ * Dynamically builds the PF2e `effect-worknesh-combat-ruse` item source with a counter badge (1–4)
+ * and isolated `inMemoryOnly` GrantItem rules for Clumsy and Enfeebled (ADR-0005).
+ */
+export function buildWorkneshRuseEffect(value: number): WorkneshRuseEffectSource {
+  if (!Number.isInteger(value) || value < RUSE_EFFECT_MIN_VALUE || value > RUSE_EFFECT_MAX_VALUE) {
+    throw new RangeError(
+      `Worknesh Combat Ruse effect badge value must be an integer from ${RUSE_EFFECT_MIN_VALUE} to ${RUSE_EFFECT_MAX_VALUE}; got ${value}.`,
+    );
+  }
+  const badgeValue = value as RuseEffectBadgeValue;
+  const grantCondition = (
+    uuid: (typeof PF2E_CONDITION_UUIDS)[keyof typeof PF2E_CONDITION_UUIDS],
+  ): WorkneshRuseGrantRule => ({
+    key: "GrantItem",
+    uuid,
+    inMemoryOnly: true,
+    onDeleteActions: { grantee: "restrict" },
+    alterations: [{ mode: "override", property: "badge-value", value: "@item.badge.value" }],
+  });
+  return {
+    name: "Effect: Worknesh Combat Ruse",
+    type: "effect",
+    img: "systems/pf2e/icons/conditions/clumsy.webp",
+    effects: [],
+    system: {
+      slug: RUSE_EFFECT_SLUG,
+      _migration: { version: PF2E_SCHEMA_VERSION, previous: null },
+      description: {
+        value:
+          "<p>From Combat Ruse (Book 4 pp. 24–25, 58–59): clumsy and enfeebled equal to badge value; decreases by 1 at turn end (2 after a critical hit).</p>",
+      },
+      level: { value: 1 },
+      traits: { value: [] },
+      duration: { expiry: null, sustained: false, unit: "unlimited", value: -1 },
+      start: { initiative: null, value: 0 },
+      tokenIcon: { show: true },
+      badge: {
+        type: "counter",
+        value: badgeValue,
+        min: RUSE_EFFECT_MIN_VALUE,
+        max: RUSE_EFFECT_MAX_VALUE,
+      },
+      rules: [
+        grantCondition(PF2E_CONDITION_UUIDS.clumsy),
+        grantCondition(PF2E_CONDITION_UUIDS.enfeebled),
+      ],
+    },
   };
 }

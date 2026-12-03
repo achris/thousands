@@ -1,12 +1,16 @@
 import { describe, expect, it } from "vitest";
+import { PF2E_SCHEMA_VERSION } from "../../src/constants.js";
 import {
+  PF2E_CONDITION_UUIDS,
   RUSE_BONUS_XP,
   RUSE_BONUS_XP_THRESHOLD,
   RUSE_DEFAULT_DC,
+  RUSE_EFFECT_SLUG,
   RUSE_ONCE_PER_ROUND_NOTE,
   RUSE_SKILLS,
   RUSE_TIERS,
   RUSE_TRAITS,
+  buildWorkneshRuseEffect,
   formatGp,
   formatRuseMatchOutcome,
   isRuseMatchOutcome,
@@ -241,5 +245,65 @@ describe("Combat Ruse pure rules", () => {
     expect(reset.summary).toContain("4 → 0");
     // Input state is not mutated.
     expect(start).toEqual({ points: 4, matchOutcome: "lost" });
+  });
+
+  it("builds effect-worknesh-combat-ruse with counter badge (1–4), PF2E_SCHEMA_VERSION, and isolated inMemoryOnly GrantItem rules", () => {
+    expect(RUSE_EFFECT_SLUG).toBe("effect-worknesh-combat-ruse");
+    expect(PF2E_CONDITION_UUIDS).toEqual({
+      clumsy: "Compendium.pf2e.conditionitems.Item.i3OJZU2nk64Df3xm",
+      enfeebled: "Compendium.pf2e.conditionitems.Item.MIRkyAjyBeXivMa7",
+    });
+
+    for (const value of [1, 2, 3, 4] as const) {
+      const effect = buildWorkneshRuseEffect(value);
+      expect(effect).toMatchObject({
+        name: "Effect: Worknesh Combat Ruse",
+        type: "effect",
+        effects: [],
+        system: {
+          slug: "effect-worknesh-combat-ruse",
+          _migration: { version: PF2E_SCHEMA_VERSION, previous: null },
+          level: { value: 1 },
+          traits: { value: [] },
+          duration: { expiry: null, sustained: false, unit: "unlimited", value: -1 },
+          start: { initiative: null, value: 0 },
+          tokenIcon: { show: true },
+          badge: { type: "counter", value, min: 1, max: 4 },
+          rules: [
+            {
+              key: "GrantItem",
+              uuid: "Compendium.pf2e.conditionitems.Item.i3OJZU2nk64Df3xm",
+              inMemoryOnly: true,
+              onDeleteActions: { grantee: "restrict" },
+              alterations: [
+                { mode: "override", property: "badge-value", value: "@item.badge.value" },
+              ],
+            },
+            {
+              key: "GrantItem",
+              uuid: "Compendium.pf2e.conditionitems.Item.MIRkyAjyBeXivMa7",
+              inMemoryOnly: true,
+              onDeleteActions: { grantee: "restrict" },
+              alterations: [
+                { mode: "override", property: "badge-value", value: "@item.badge.value" },
+              ],
+            },
+          ],
+        },
+      });
+      expect(effect.system.description.value).toContain("Book 4");
+      expect(effect.img).toBeTruthy();
+    }
+
+    // Returns fresh objects so callers cannot mutate shared rule arrays.
+    const a = buildWorkneshRuseEffect(2);
+    const b = buildWorkneshRuseEffect(2);
+    expect(a).not.toBe(b);
+    expect(a.system.rules).not.toBe(b.system.rules);
+
+    // Rejects out-of-range or non-integer badge values.
+    for (const bad of [0, -1, 5, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => buildWorkneshRuseEffect(bad)).toThrow(RangeError);
+    }
   });
 });
