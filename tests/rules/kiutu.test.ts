@@ -17,6 +17,7 @@ import {
   kiutuMonthStatus,
   kiutuSurvivorTier,
   monthParticipants,
+  normalizeKiutuAdjustment,
   normalizeKiutuState,
   planKiutu,
   replayKiutu,
@@ -293,6 +294,15 @@ describe("Rebuild Kiutu rules", () => {
     ]);
     expect(replayed.state.rp).toBe(3);
     expect(replayed.plans.map((p) => p.rpAfter)).toEqual([0, 1, 4, 3]);
+
+    expect(normalizeKiutuAdjustment({ mode: "delta", amount: -1.9 })).toEqual({
+      mode: "delta",
+      amount: -1,
+    });
+    expect(normalizeKiutuAdjustment({ mode: "set", rp: 3.8 })).toEqual({ mode: "set", rp: 3 });
+    expect(normalizeKiutuAdjustment({ mode: "set", rp: -2.2 })).toEqual({ mode: "set", rp: -3 });
+    expect(normalizeKiutuAdjustment({ mode: "delta", amount: Number.NaN })).toBeNull();
+    expect(normalizeKiutuAdjustment({ mode: "set", rp: Number.POSITIVE_INFINITY })).toBeNull();
   });
 
   it("plans and replays Reset to Month 1, 0 RP, no active or pending bonus, and empty participation/counts without corrupting later transitions", () => {

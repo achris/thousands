@@ -25,8 +25,8 @@ import {
   studyBranchOption,
   studyOption,
   type AllowedActivities,
+  type ResearchCheckPick,
   type ResearchFlag,
-  type ResearchPick,
   type StatisticLike,
   type StudySetting,
   type StudyUi,
@@ -1097,7 +1097,8 @@ describe("automatic triggers", () => {
 
 describe("Practical Research", () => {
   function makeResearchUi(
-    pickResult: (Omit<ResearchPick, "actor"> & { actor?: ReturnType<typeof makeActor> }) | null,
+    pickResult:
+      (Omit<ResearchCheckPick, "actor"> & { actor?: ReturnType<typeof makeActor> }) | null,
   ) {
     const ui = {
       posted: [] as ResearchFlag[],

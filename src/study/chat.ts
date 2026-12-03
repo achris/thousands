@@ -50,12 +50,10 @@ export function entryFromMessage(message: MessageLike): StudyEntry | null {
       typeof mod?.skipMonth === "number" && Number.isInteger(mod.skipMonth) && mod.skipMonth >= 1
         ? mod.skipMonth
         : undefined;
-    const site = isResearchSiteId(mod?.skipSite) ? mod.skipSite : undefined;
     return {
       id: skip,
       activity,
       degree: "skipped",
-      ...(site ? { site } : {}),
       ...(month !== undefined ? { month } : {}),
     };
   }

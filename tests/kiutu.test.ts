@@ -26,7 +26,8 @@ import {
   researchSiteOption,
   startResearch,
   studyOption,
-  type ResearchPick,
+  type KiutuActionPick,
+  type ResearchCheckPick,
   type ResearchUi,
   type StudyActor,
 } from "../src/study/roll.js";
@@ -108,7 +109,7 @@ function makeResearchPc(id = "pc-res", name = "Conversant PC", initialFlags: Stu
 }
 
 function makeResearchUi(
-  pick: (Omit<ResearchPick, "actor"> & { actor?: StudyActor }) | null,
+  pick: KiutuActionPick | (Omit<ResearchCheckPick, "actor"> & { actor?: StudyActor }) | null,
   id = "kiutu-1",
 ) {
   const ui = {
@@ -120,7 +121,11 @@ function makeResearchUi(
     postKiutu: vi.fn<(text: string, data: KiutuFlag) => Promise<void>>(async () => undefined),
     postKiutuSummary: vi.fn<(text: string) => Promise<void>>(async () => undefined),
     pickResearch: vi.fn(async (actors: readonly StudyActor[]) =>
-      pick ? { actor: pick.actor ?? actors[0]!, ...pick } : null,
+      pick
+        ? "kiutuAction" in pick && pick.kiutuAction
+          ? pick
+          : { actor: pick.actor ?? actors[0]!, ...pick }
+        : null,
     ),
   } satisfies ResearchUi;
   return ui;
@@ -808,6 +813,99 @@ describe("Rebuild Kiutu workflow & store", () => {
     });
   });
 
+  it("does not attach a Bloodsalt month or mutate kiutuStore when non-Bloodsalt Practical Research clears skipDowntime", async () => {
+    const store = makeStore({ month: 2, rp: 1 });
+
+    // Actor who already completed Rebuild Kiutu in Month 2 and also has skipDowntime pending
+    const { actor: nia, flags: niaFlags } = makeResearchPc("pc-nia", "Nia", {
+      skipDowntime: true,
+      skipNext: true,
+    });
+    await applyKiutuEntry(
+      store,
+      kiutuEntryFromOperation("k-nia-m2", {
+        kind: "check",
+        actorId: "pc-nia",
+        actorName: "Nia",
+        month: 2,
+        degree: "success",
+      }),
+    );
+
+    // Non-Bloodsalt site ("osibu") bypasses the Bloodsalt monthly lock and posts skip WITHOUT a Bloodsalt month
+    const osibuSkipUi = makeResearchUi(
+      { activity: "practical-research", kind: "primary", site: "osibu", skill: "diplomacy" },
+      "osibu-skip-1",
+    );
+    await startResearch(nia, osibuSkipUi, { kiutuStore: store });
+    expect(osibuSkipUi.warn).not.toHaveBeenCalled();
+    expect(osibuSkipUi.postSkip).toHaveBeenCalledWith(nia, "osibu-skip-1", "practical-research");
+
+    store.write.mockClear();
+    const osibuSkipEntry = entryFromMessage({
+      actor: nia,
+      flags: { thousands: { skip: "osibu-skip-1", skipActivity: "practical-research" } },
+      update: vi.fn(async () => undefined),
+    })!;
+    expect(osibuSkipEntry).toEqual({
+      id: "osibu-skip-1",
+      activity: "practical-research",
+      degree: "skipped",
+    });
+    expect(await applyStudy(nia, osibuSkipEntry, store)).toBe(true);
+    expect(niaFlags()).toMatchObject({ skipDowntime: false, skipNext: true });
+    expect(store.write).not.toHaveBeenCalled();
+    expect(monthParticipants(store.current(), 2)).toEqual([
+      { actorId: "pc-nia", actorName: "Nia", activity: "kiutu" },
+    ]);
+
+    // Freeform Practical Research with skipDowntime also omits Bloodsalt month and leaves kiutuStore untouched
+    const { actor: tarek, flags: tarekFlags } = makeResearchPc("pc-tarek", "Tarek", {
+      skipDowntime: true,
+    });
+    const freeformSkipUi = makeResearchUi(
+      { activity: "practical-research", kind: "primary", skill: "diplomacy" },
+      "freeform-skip-1",
+    );
+    await startResearch(tarek, freeformSkipUi, { kiutuStore: store });
+    expect(freeformSkipUi.postSkip).toHaveBeenCalledWith(
+      tarek,
+      "freeform-skip-1",
+      "practical-research",
+    );
+
+    store.write.mockClear();
+    const freeformSkipEntry = entryFromMessage({
+      actor: tarek,
+      flags: { thousands: { skip: "freeform-skip-1", skipActivity: "practical-research" } },
+      update: vi.fn(async () => undefined),
+    })!;
+    expect(await applyStudy(tarek, freeformSkipEntry, store)).toBe(true);
+    expect(tarekFlags()).toMatchObject({ skipDowntime: false });
+    expect(store.write).not.toHaveBeenCalled();
+    expect(monthParticipants(store.current(), 2)).toEqual([
+      { actorId: "pc-nia", actorName: "Nia", activity: "kiutu" },
+    ]);
+
+    // Explicit non-Bloodsalt site entry passed to applyStudy never mutates kiutuStore even if month is set
+    const { actor: cara } = makeResearchPc("pc-cara", "Cara", { skipDowntime: true });
+    store.write.mockClear();
+    expect(
+      await applyStudy(
+        cara,
+        {
+          id: "osibu-explicit-skip",
+          activity: "practical-research",
+          site: "osibu",
+          degree: "skipped",
+          month: 2,
+        },
+        store,
+      ),
+    ).toBe(true);
+    expect(store.write).not.toHaveBeenCalled();
+  });
+
   it("synchronizes Bloodsalt Practical Research participation and success counts into kiutuStore and recalculates cleanly on reroll", async () => {
     const { actor: nia, flags: niaFlags } = makeResearchPc("pc-nia", "Nia");
     const { actor: tarek } = makeResearchPc("pc-tarek", "Tarek");
@@ -1341,6 +1439,93 @@ describe("Rebuild Kiutu Foundry adapter", () => {
     expect(html).toContain("&lt;Alice&gt; (Rebuild Kiutu)");
     expect(html).toContain("Bob (Bloodsalt Research)");
     expect(html).toContain("Cara (Downtime Skip)");
+  });
+
+  it("displays both active current-month and earned next-month +1 bonus indicators in renderKiutuStatus", () => {
+    vi.stubGlobal("foundry", {
+      utils: { escapeHTML: (s: string) => s },
+    });
+
+    const bothHtml = renderKiutuStatus({
+      month: 2,
+      rp: 2,
+      critsByMonth: { 1: 1, 2: 1 },
+    });
+    expect(bothHtml).toContain(
+      "+1 circumstance bonus: Active (from Month 1 Critical Success); earned for Month 3",
+    );
+
+    const activeOnlyHtml = renderKiutuStatus({
+      month: 2,
+      rp: 1,
+      critsByMonth: { 1: 1 },
+    });
+    expect(activeOnlyHtml).toContain(
+      "<p>+1 circumstance bonus: Active (from Month 1 Critical Success)</p>",
+    );
+  });
+
+  it("warns instead of silently cancelling when a single branchless actor submits Practical Research", async () => {
+    const { actor: branchlessConversant } = makePc("pc-conv", "Branchless Conversant");
+    const convRank = featFor("academia:rank:conversant");
+    (branchlessConversant.items as ItemLike[]).push({
+      id: convRank._id,
+      system: { slug: convRank.system.slug },
+    });
+    const { actor: branchlessInitiate } = makePc("pc-init", "Branchless Initiate");
+    const warn = vi.fn();
+    const fields: Record<string, string> = {
+      activity: "practical-research",
+      actor: "0",
+      site: "",
+      kind: "",
+      skill: "arcana",
+      dc: "20",
+      outcome: "",
+      note: "",
+    };
+    const wait = vi.fn(
+      async (config: {
+        buttons: {
+          action: string;
+          callback: (
+            e: unknown,
+            b: { form: { elements: { namedItem(n: string): { value: string } | null } } },
+          ) => unknown;
+        }[];
+      }) =>
+        config.buttons
+          .find((b) => b.action === "research")!
+          .callback(null, {
+            form: {
+              elements: { namedItem: (name: string) => ({ value: fields[name] ?? "" }) },
+            },
+          }),
+    );
+
+    vi.stubGlobal("game", {
+      user: { isGM: true, character: null },
+      actors: [branchlessConversant],
+      settings: { register: vi.fn(), get: () => ({}), set: vi.fn() },
+      modules: { get: () => ({}) },
+    });
+    vi.stubGlobal("canvas", { tokens: { controlled: [] } });
+    vi.stubGlobal("ui", { notifications: { warn } });
+    vi.stubGlobal("foundry", {
+      utils: { randomID: () => "br-1", escapeHTML: (s: string) => s },
+      applications: { api: { DialogV2: { wait } } },
+    });
+
+    await research(branchlessConversant);
+    expect(warn).toHaveBeenCalledWith(
+      "Branchless Conversant needs a branch feat for Practical Research.",
+    );
+
+    warn.mockClear();
+    await research(branchlessInitiate);
+    expect(warn).toHaveBeenCalledWith(
+      "Branchless Initiate must hold Conversant or Lore-Speaker rank for Practical Research (current rank: initiate).",
+    );
   });
 
   it("exposes +1/-1/Set RP and Reset controls in /research, posts GM-whispered Apply Cards, enforces GM-only visibility, and resets persisted state cleanly", async () => {

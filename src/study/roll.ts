@@ -15,6 +15,7 @@ import {
   isKiutuSkill,
   isResearchSiteId,
   kiutuMonthStatus,
+  normalizeKiutuAdjustment,
   normalizeKiutuState,
   researchDc,
   researchSkills,
@@ -152,10 +153,14 @@ export type KiutuDialogAction =
   | { kind: "reset" }
   | { kind: "summary" };
 
-export interface ResearchPick {
+export interface KiutuActionPick {
+  /** Party-wide GM Bloodsalt/Kiutu control action chosen instead of a character check. */
+  kiutuAction: KiutuDialogAction;
+}
+
+export interface ResearchCheckPick {
   activity?: ResearchActivity;
-  /** GM-only Bloodsalt/Kiutu control action chosen instead of a check. */
-  kiutuAction?: KiutuDialogAction;
+  kiutuAction?: undefined;
   actor: StudyActor;
   kind?: BranchKind;
   site?: ResearchSiteId;
@@ -165,6 +170,8 @@ export interface ResearchPick {
   outcome?: DegreeOfSuccess;
   note?: string;
 }
+
+export type ResearchPick = KiutuActionPick | ResearchCheckPick;
 
 export interface ResearchPickOptions {
   initialActivity?: ResearchActivity;
@@ -372,6 +379,55 @@ function participationWarning(
   return `${actorName} already participated in Month ${month} (${KIUTU_ACTIVITY_LABELS[activity]}). Only one Bloodsalt downtime activity is allowed per month; advance to the next month first.`;
 }
 
+/** Returns true if the actor's Bloodsalt monthly slot is open; warns and returns false if already used. */
+function checkMonthlyParticipation(
+  kiutu: KiutuState | undefined,
+  actorId: string,
+  actorName: string,
+  ui: ResearchUi,
+): boolean {
+  const prior = kiutu ? actorParticipation(kiutu, actorId) : null;
+  if (prior && kiutu) {
+    ui.warn(participationWarning(actorName, kiutu.month, prior.activity));
+    return false;
+  }
+  return true;
+}
+
+async function handleKiutuAction(
+  action: KiutuDialogAction,
+  ui: ResearchUi,
+  kiutuStore?: KiutuStore,
+): Promise<void> {
+  if (action.kind === "next-month" && kiutuStore) {
+    const next = await advanceKiutuMonth(kiutuStore, ui.newId());
+    const { warning } = kiutuMonthStatus(next);
+    if (warning) ui.warn(warning);
+    return;
+  }
+  if (action.kind === "reset" && kiutuStore) {
+    await resetKiutu(kiutuStore, ui.newId());
+    return;
+  }
+  if (action.kind === "adjust") {
+    const normalized = normalizeKiutuAdjustment(action.change);
+    if (!normalized) {
+      ui.warn("Enter a valid Restoration Points value.");
+      return;
+    }
+    const op: KiutuOperation = { kind: "adjust", change: normalized };
+    const label =
+      normalized.mode === "delta"
+        ? `GM adjusts Restoration Points (${normalized.amount >= 0 ? `+${normalized.amount}` : normalized.amount}).`
+        : `GM sets Restoration Points to ${Math.max(0, normalized.rp)}.`;
+    await ui.postKiutu?.(label, { id: ui.newId(), op });
+    return;
+  }
+  if (action.kind === "summary") {
+    await ui.postKiutuSummary?.(formatKiutuSummary(kiutuStore?.read()));
+  }
+}
+
 /** Runs Practical Research or Rebuild Kiutu: GM picks character, activity, and check options. */
 export async function startResearch(
   actors: StudyActor | readonly StudyActor[],
@@ -392,44 +448,14 @@ export async function startResearch(
       : await ui.pickResearch(list);
   if (!picked) return;
   if (picked.kiutuAction) {
-    if (picked.kiutuAction.kind === "next-month" && options?.kiutuStore) {
-      const next = await advanceKiutuMonth(options.kiutuStore, ui.newId());
-      const { warning } = kiutuMonthStatus(next);
-      if (warning) ui.warn(warning);
-    } else if (picked.kiutuAction.kind === "reset" && options?.kiutuStore) {
-      await resetKiutu(options.kiutuStore, ui.newId());
-    } else if (picked.kiutuAction.kind === "adjust") {
-      const { change } = picked.kiutuAction;
-      if (
-        (change.mode === "delta" && !Number.isFinite(change.amount)) ||
-        (change.mode === "set" && !Number.isFinite(change.rp))
-      ) {
-        ui.warn("Enter a valid Restoration Points value.");
-        return;
-      }
-      const normalized: KiutuAdjustment =
-        change.mode === "delta"
-          ? { mode: "delta", amount: Math.trunc(change.amount) }
-          : { mode: "set", rp: Math.floor(change.rp) };
-      const op: KiutuOperation = { kind: "adjust", change: normalized };
-      const label =
-        normalized.mode === "delta"
-          ? `GM adjusts Restoration Points (${normalized.amount >= 0 ? `+${normalized.amount}` : normalized.amount}).`
-          : `GM sets Restoration Points to ${Math.max(0, normalized.rp)}.`;
-      await ui.postKiutu?.(label, { id: ui.newId(), op });
-    } else if (picked.kiutuAction.kind === "summary") {
-      await ui.postKiutuSummary?.(formatKiutuSummary(options?.kiutuStore?.read()));
-    }
+    await handleKiutuAction(picked.kiutuAction, ui, options?.kiutuStore);
     return;
   }
   const activity: ResearchActivity = picked.activity ?? "practical-research";
   const kiutu = options?.kiutuStore ? normalizeKiutuState(options.kiutuStore.read()) : undefined;
   const actorId = picked.actor.id ?? picked.actor.name;
   if (activity === "kiutu") {
-    const prior = kiutu ? actorParticipation(kiutu, actorId) : null;
-    if (prior && kiutu) {
-      return ui.warn(participationWarning(picked.actor.name, kiutu.month, prior.activity));
-    }
+    if (!checkMonthlyParticipation(kiutu, actorId, picked.actor.name, ui)) return;
     const kiutuState = kiutu ?? normalizeKiutuState();
     if (readState(picked.actor).flags.skipDowntime) {
       await ui.postSkip(picked.actor, ui.newId(), "kiutu", kiutuState.month);
@@ -457,14 +483,11 @@ export async function startResearch(
   const state = validateResearchActor(picked.actor, ui);
   if (!state) return;
   const { site } = picked;
-  if (site === "bloodsalt" && kiutu) {
-    const prior = actorParticipation(kiutu, actorId);
-    if (prior) {
-      return ui.warn(participationWarning(picked.actor.name, kiutu.month, prior.activity));
-    }
+  if (site === "bloodsalt" && !checkMonthlyParticipation(kiutu, actorId, picked.actor.name, ui)) {
+    return;
   }
   if (state.flags.skipDowntime) {
-    if (kiutu) {
+    if (site === "bloodsalt" && kiutu) {
       await ui.postSkip(picked.actor, ui.newId(), "practical-research", kiutu.month);
     } else {
       await ui.postSkip(picked.actor, ui.newId(), "practical-research");
