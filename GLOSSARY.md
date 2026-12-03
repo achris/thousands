@@ -55,8 +55,16 @@ A pending penalty from critically failing `Study`, `Cram`, or freeform `Practica
 _Avoid_: Cooldown, study penalty
 
 **Downtime Skip**:
-A site-specific recovery penalty (such as `Bloodsalt`) that forfeits the next downtime opportunity across both `Study` and `Practical Research`.
+A site-specific recovery penalty (such as `Bloodsalt`) that forfeits the next downtime opportunity across `Study`, `Practical Research`, and **Rebuild Kiutu**.
 _Avoid_: Study skip, site lockout
+
+**Rebuild Kiutu**:
+The Book 3 companion 1-month downtime activity alongside `Bloodsalt` `Practical Research` that earns party-wide **Restoration Points** on a DC 24 Athletics, Crafting, or Society check and shares the 3-month Bloodsalt downtime window.
+_Avoid_: Kiutu restoration, village rebuild
+
+**Restoration Points (RP)**:
+Party-wide progress earned via **Rebuild Kiutu** across the 3-month `Bloodsalt` downtime window, determining Chapter 2 survivor outcomes, distress-check DCs, and bonus XP.
+_Avoid_: Kiutu points, rebuild points
 
 **Cram Fatigue**:
 A lingering risk from `Cram` that triggers a daily DC 8 flat check after resting until the character next takes `Study`, applying `Fatigued` on failure unless suppressed by a **Classroom Advantage**.
@@ -101,6 +109,16 @@ _Avoid_: Main track, campaign track
 **Delegation Bias**:
 A degree-of-success shift or reroll applied when one of the six accompanying Magaambya teachers attends a Discovery or Influence check with a specific `Mzali Diplomacy` **Influence Figure**.
 _Avoid_: Teacher modifier, faculty bonus
+
+### Worknesh Combat Ruse
+
+**Combat Ruse**:
+The Book 4 Chapter 1 once-per-round 1-action encounter activity used during Worknesh's Challenge to conceal combat prowess and earn party-wide **Ruse Points**.
+_Avoid_: Exhibition bluff, ruse check
+
+**Ruse Points**:
+Party-wide progress accrued from **Combat Ruse** checks and the exhibition match outcome, determining Worknesh's starting decaying `clumsy` and `enfeebled` condition values (`1–4`) in Chapter 3.
+_Avoid_: Deception points, exhibition score
 
 ### Workflow
 
