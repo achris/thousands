@@ -14,14 +14,17 @@ import {
   ruse,
 } from "../src/ruse/foundry.js";
 import {
+  RUSE_MATCH_OUTCOME_ID,
   applyRuseEntry,
   describeRuseEntry,
+  formatRuseSummary,
   parseRuseOption,
   ruseEntryFromMessage,
   ruseOption,
   ruseSkillChoices,
   startRuse,
   type RuseActor,
+  type RuseFlag,
   type RusePick,
   type RuseStatistic,
   type RuseStore,
@@ -218,6 +221,228 @@ describe("Combat Ruse tracker workflow", () => {
     expect(await applyRuseEntry(store, e1Fail, { postRuse })).toBe(true);
     expect(store.state.points).toBe(1);
   });
+
+  it("records and flips match outcome (won ↔ lost) idempotently without stacking deltas, including after a reset", async () => {
+    const store = makeStore({});
+    const posted: { text: string; data?: RuseFlag }[] = [];
+    let seq = 0;
+    const makeUi = (pick: RusePick | null): RuseUi => ({
+      pickRuse: vi.fn(async () => pick),
+      warn: vi.fn(),
+      postRuse: vi.fn(async (text: string, data?: RuseFlag) => {
+        posted.push({ text, data });
+      }),
+      newId: () => `gm-${++seq}`,
+    });
+    const flagMsg = (data: RuseFlag): MessageLike => ({
+      actor: null,
+      flags: { thousands: { ruse: data } },
+      update: vi.fn(async () => undefined),
+    });
+
+    // Seed two checks: +2, +2 => 4 Ruse Points.
+    await applyRuseEntry(store, ruseEntryFromMessage(checkMessage("c1", "criticalSuccess"))!);
+    await applyRuseEntry(store, ruseEntryFromMessage(checkMessage("c2", "criticalSuccess"))!);
+    expect(store.state.points).toBe(4);
+
+    // GM records Party Lost (+2) even with no actors selected.
+    const lostUi = makeUi({ mode: "match", outcome: "lost" });
+    await startRuse([], store, lostUi, { isGM: true });
+    expect(lostUi.warn).not.toHaveBeenCalled();
+    const lostFlag = posted.at(-1)?.data;
+    expect(lostFlag).toEqual({
+      id: RUSE_MATCH_OUTCOME_ID,
+      op: { kind: "match", outcome: "lost" },
+    });
+
+    const lostEntry = ruseEntryFromMessage(flagMsg(lostFlag!))!;
+    expect(describeRuseEntry(store.read(), lostEntry)).toEqual({
+      text: "Match outcome (Party Lost): +2 Ruse Points (4 → 6).",
+      done: false,
+    });
+    expect(await applyRuseEntry(store, lostEntry, lostUi)).toBe(true);
+    expect(store.state.points).toBe(6);
+    expect(store.state.matchOutcome).toBe("lost");
+    expect(store.state.history).toHaveLength(3);
+
+    // Double-Apply on the same match outcome is a no-op.
+    expect(await applyRuseEntry(store, lostEntry, lostUi)).toBe(false);
+    expect(describeRuseEntry(store.read(), lostEntry).done).toBe(true);
+    expect(store.state.points).toBe(6);
+
+    // GM flips match outcome to Party Won (-1): replaces prior match record without stacking.
+    const wonUi = makeUi({ mode: "match", outcome: "won" });
+    await startRuse([], store, wonUi, { isGM: true });
+    const wonFlag = posted.at(-1)?.data;
+    expect(wonFlag).toEqual({
+      id: RUSE_MATCH_OUTCOME_ID,
+      op: { kind: "match", outcome: "won" },
+    });
+
+    const wonEntry = ruseEntryFromMessage(flagMsg(wonFlag!))!;
+    const replaceDesc = describeRuseEntry(store.read(), wonEntry);
+    expect(replaceDesc.done).toBe(false);
+    expect(replaceDesc.text).toContain("Party Lost");
+    expect(replaceDesc.text).toContain("Party Won");
+    expect(replaceDesc.text).toContain("6 → 3");
+
+    expect(await applyRuseEntry(store, wonEntry, wonUi)).toBe(true);
+    expect(store.state.points).toBe(3);
+    expect(store.state.matchOutcome).toBe("won");
+    expect(store.state.history).toHaveLength(3);
+    expect(posted.at(-1)?.text).toContain("6 → 3");
+
+    // Flipping back to Party Lost restores 6 without stacking.
+    expect(await applyRuseEntry(store, lostEntry, lostUi)).toBe(true);
+    expect(store.state.points).toBe(6);
+    expect(store.state.matchOutcome).toBe("lost");
+    expect(store.state.history).toHaveLength(3);
+
+    // Reset clears points & matchOutcome, and a subsequent Party Lost applies cleanly after reset.
+    const resetUi = makeUi({ mode: "adjust", change: { mode: "reset" } });
+    await startRuse([], store, resetUi, { isGM: true });
+    const resetEntry = ruseEntryFromMessage(flagMsg(posted.at(-1)!.data!))!;
+    expect(await applyRuseEntry(store, resetEntry, resetUi)).toBe(true);
+    expect(store.state.points).toBe(0);
+    expect(store.state.matchOutcome).toBeUndefined();
+
+    // Post-reset Party Lost (+2) applies cleanly even though pre-reset history had Party Lost.
+    expect(await applyRuseEntry(store, lostEntry, lostUi)).toBe(true);
+    expect(store.state.points).toBe(2);
+    expect(store.state.matchOutcome).toBe("lost");
+    // Flipping post-reset match outcome to Party Won (-1) clamps cleanly at 0 (from 0 base).
+    expect(await applyRuseEntry(store, wonEntry, wonUi)).toBe(true);
+    expect(store.state.points).toBe(0);
+    expect(store.state.matchOutcome).toBe("won");
+  });
+
+  it("posts and applies direct GM adjustments (+1, -1, Set, Reset) idempotently with minimum-0 clamping", async () => {
+    const store = makeStore({});
+    const posted: { text: string; data?: RuseFlag }[] = [];
+    let seq = 0;
+    const runAdjust = async (pick: RusePick) => {
+      const ui: RuseUi = {
+        pickRuse: vi.fn(async () => pick),
+        warn: vi.fn(),
+        postRuse: vi.fn(async (text: string, data?: RuseFlag) => {
+          posted.push({ text, data });
+        }),
+        newId: () => `adj-${++seq}`,
+      };
+      await startRuse([], store, ui, { isGM: true });
+      const data = posted.at(-1)?.data;
+      expect(data).toBeDefined();
+      const entry = ruseEntryFromMessage({
+        actor: null,
+        flags: { thousands: { ruse: data } },
+        update: vi.fn(async () => undefined),
+      })!;
+      expect(await applyRuseEntry(store, entry, ui)).toBe(true);
+      // Re-clicking Apply is a no-op.
+      expect(await applyRuseEntry(store, entry, ui)).toBe(false);
+    };
+
+    await runAdjust({ mode: "adjust", change: { mode: "delta", amount: -1 } });
+    expect(store.state.points).toBe(0);
+
+    await runAdjust({ mode: "adjust", change: { mode: "delta", amount: 1 } });
+    expect(store.state.points).toBe(1);
+
+    await runAdjust({ mode: "adjust", change: { mode: "set", value: 10 } });
+    expect(store.state.points).toBe(10);
+
+    await runAdjust({ mode: "adjust", change: { mode: "delta", amount: -1 } });
+    expect(store.state.points).toBe(9);
+
+    await runAdjust({ mode: "adjust", change: { mode: "set", value: -5 } });
+    expect(store.state.points).toBe(0);
+
+    await runAdjust({ mode: "adjust", change: { mode: "set", value: 14 } });
+    expect(store.state.points).toBe(14);
+
+    await runAdjust({ mode: "adjust", change: { mode: "reset" } });
+    expect(store.state.points).toBe(0);
+  });
+
+  it("formats GM Chapter 3 summary across all tiers and blocks non-GM players from GM management actions", async () => {
+    const s0 = formatRuseSummary({ points: 3 });
+    expect(s0).toContain("Ruse Points: 3");
+    expect(s0).toContain("0–3 Ruse Points");
+    expect(s0).toContain("0");
+    expect(s0).toContain("100 gp");
+    expect(s0).not.toContain("30 XP");
+
+    const s1 = formatRuseSummary({ points: 4 });
+    expect(s1).toContain("4–7 Ruse Points");
+    expect(s1).toContain("clumsy 1");
+    expect(s1).toContain("enfeebled 1");
+    expect(s1).toContain("500 gp");
+    expect(s1).not.toContain("30 XP");
+
+    const s2 = formatRuseSummary({ points: 8, matchOutcome: "won" });
+    expect(s2).toContain("8–11 Ruse Points");
+    expect(s2).toContain("Party Won");
+    expect(s2).toContain("clumsy 2");
+    expect(s2).toContain("enfeebled 2");
+    expect(s2).toContain("1,000 gp");
+    expect(s2).toContain("30 XP");
+
+    const s3 = formatRuseSummary({ points: 15 });
+    expect(s3).toContain("12–15 Ruse Points");
+    expect(s3).toContain("clumsy 3");
+    expect(s3).toContain("enfeebled 3");
+    expect(s3).toContain("2,000 gp");
+    expect(s3).toContain("30 XP");
+
+    const s4 = formatRuseSummary({ points: 16, matchOutcome: "lost" });
+    expect(s4).toContain("16+ Ruse Points");
+    expect(s4).toContain("Party Lost");
+    expect(s4).toContain("clumsy 4");
+    expect(s4).toContain("enfeebled 4");
+    expect(s4).toContain("5,000 gp");
+    expect(s4).toContain("30 XP");
+
+    // GM summary posts without an Apply Card flag.
+    const store = makeStore({ points: 9, matchOutcome: "lost" });
+    const gmPost = vi.fn(async () => undefined);
+    await startRuse(
+      [],
+      store,
+      {
+        pickRuse: vi.fn(async (): Promise<RusePick> => ({ mode: "summary" })),
+        warn: vi.fn(),
+        postRuse: gmPost,
+        newId: () => "x",
+      },
+      { isGM: true },
+    );
+    expect(gmPost).toHaveBeenCalledTimes(1);
+    expect(gmPost).toHaveBeenCalledWith(expect.stringContaining("Ruse Points: 9"));
+    expect(gmPost).toHaveBeenCalledWith(expect.stringContaining("1,000 gp"));
+    expect(gmPost).toHaveBeenCalledWith(expect.stringContaining("30 XP"));
+    // Second arg (Apply Card flag) must be undefined for summary whispers.
+    expect((gmPost.mock.calls[0] as unknown[] | undefined)?.[1]).toBeUndefined();
+
+    // Non-GM player is blocked from match, adjust, and summary modes.
+    const hero = makeActor("a1", "Nia");
+    const forbidden: RusePick[] = [
+      { mode: "match", outcome: "lost" },
+      { mode: "adjust", change: { mode: "delta", amount: 1 } },
+      { mode: "summary" },
+    ];
+    for (const pick of forbidden) {
+      const warn = vi.fn();
+      const postRuse = vi.fn(async () => undefined);
+      await startRuse(
+        [hero],
+        store,
+        { pickRuse: vi.fn(async () => pick), warn, postRuse, newId: () => "p" },
+        { isGM: false },
+      );
+      expect(warn).toHaveBeenCalledOnce();
+      expect(postRuse).not.toHaveBeenCalled();
+    }
+  });
 });
 
 describe("Combat Ruse Foundry adapter", () => {
@@ -227,6 +452,7 @@ describe("Combat Ruse Foundry adapter", () => {
     controlled?: { actor?: RuseActor | null }[];
     actors?: RuseActor[];
     initialState?: StoredRuseState;
+    randomID?: () => string;
     dialogResult?: unknown;
     onDialog?: (config: {
       window: { title: string };
@@ -238,7 +464,11 @@ describe("Combat Ruse Foundry adapter", () => {
     const hooks: Record<string, (...args: unknown[]) => unknown> = {};
     const CHAT_COMMANDS: Record<string, { rgx: RegExp; fn: (...args: unknown[]) => boolean }> = {};
     const mod: { api?: Record<string, unknown> } = {};
-    const created: { content: string; whisper: string[] }[] = [];
+    const created: {
+      content: string;
+      whisper: string[];
+      flags?: Record<string, Record<string, unknown>>;
+    }[] = [];
     const warnings: string[] = [];
     let worldState: StoredRuseState = structuredClone(opts.initialState ?? {});
     const register = vi.fn();
@@ -276,7 +506,7 @@ describe("Combat Ruse Foundry adapter", () => {
       },
     });
     vi.stubGlobal("foundry", {
-      utils: { randomID: () => "f-ruse-1", escapeHTML },
+      utils: { randomID: opts.randomID ?? (() => "f-ruse-1"), escapeHTML },
       applications: {
         api: { DialogV2: { wait } },
         sidebar: { tabs: { ChatLog: { CHAT_COMMANDS } } },
@@ -395,12 +625,16 @@ describe("Combat Ruse Foundry adapter", () => {
     expect(dialogContent).toContain('value="gladiatorial-lore"');
     expect(dialogContent).not.toContain('value="stealth"');
     expect(toggledSkillHtml).toContain('value="stealth"');
-    // Player never sees other party members, hidden Ruse Points, or Chapter 3 spoilers.
+    // Player never sees other party members, hidden Ruse Points, GM controls, or Chapter 3 spoilers.
     expect(dialogContent).not.toContain("Other Hero");
     expect(dialogContent).not.toContain("clumsy");
     expect(dialogContent).not.toContain("enfeebled");
     expect(dialogContent).not.toContain("Worknesh");
     expect(dialogContent).not.toContain("16");
+    expect(dialogContent).not.toContain('name="action"');
+    expect(dialogContent).not.toContain("Record Match Outcome");
+    expect(dialogContent).not.toContain("adj:set");
+    expect(dialogContent).not.toContain("Summary");
     // Roll invoked with edited DC 35 and All skills enabled.
     expect(hero.skills.stealth?.roll).toHaveBeenCalledWith({
       dc: 35,
@@ -578,5 +812,205 @@ describe("Combat Ruse Foundry adapter", () => {
     expect(env.getWorldState().points).toBe(1);
     expect(env.created[0]?.whisper).toEqual(["gm1"]);
     expect(env.created[0]?.content).toContain("Ruse Points: 2 → 1");
+  });
+
+  it("renders GM dialog with current Ruse Points status, management actions, and dynamic field visibility", async () => {
+    const hero = makeActor("a1", "Nia");
+    let dialogContent = "";
+    const rollFields = { style: { display: "" } };
+    const setPointsFields = { style: { display: "none" } };
+    const visibilityLog: { action: string; roll: string; setPts: string }[] = [];
+
+    const env = stubFoundryEnv({
+      isGM: true,
+      actors: [hero],
+      initialState: { points: 8, matchOutcome: "lost" },
+      onDialog: (config) => {
+        dialogContent = config.content;
+        const listeners: Record<string, () => void> = {};
+        const actionEl = {
+          value: "check",
+          addEventListener: (ev: string, fn: () => void) => {
+            listeners[`action:${ev}`] = fn;
+          },
+        };
+        const skillEl = { value: "athletics", innerHTML: "", options: [{ value: "athletics" }] };
+        const allSkillsEl = { checked: false, addEventListener: vi.fn() };
+        const root = {
+          querySelector: (sel: string) => {
+            if (sel === 'select[name="action"]') return actionEl;
+            if (sel === 'select[name="skill"]') return skillEl;
+            if (sel === 'input[name="allSkills"]') return allSkillsEl;
+            if (sel === ".thousands-roll-fields") return rollFields;
+            if (sel === ".thousands-set-points") return setPointsFields;
+            return null;
+          },
+        } as unknown as HTMLElement;
+        config.render?.({}, { element: root });
+        visibilityLog.push({
+          action: actionEl.value,
+          roll: rollFields.style.display,
+          setPts: setPointsFields.style.display,
+        });
+        for (const next of ["match:won", "adj:set", "summary"]) {
+          actionEl.value = next;
+          listeners["action:change"]?.();
+          visibilityLog.push({
+            action: next,
+            roll: rollFields.style.display,
+            setPts: setPointsFields.style.display,
+          });
+        }
+        return config.buttons[0]!.callback(
+          {},
+          {
+            form: {
+              elements: {
+                namedItem: (name: string) => (name === "action" ? { value: "summary" } : null),
+              },
+            },
+          },
+        );
+      },
+    });
+
+    await ruse();
+    expect(env.warnings).toEqual([]);
+    // GM dialog shows party status and Chapter 3 payoff info.
+    expect(dialogContent).toContain("8");
+    expect(dialogContent).toContain("8–11 Ruse Points");
+    expect(dialogContent).toContain("Party Lost");
+    expect(dialogContent).toContain("clumsy 2");
+    expect(dialogContent).toContain("enfeebled 2");
+    expect(dialogContent).toContain("1,000 gp");
+    expect(dialogContent).toContain("30 XP");
+    // GM dialog exposes Record Match Outcome, direct adjustments, and summary actions.
+    expect(dialogContent).toContain('name="action"');
+    expect(dialogContent).toContain('value="match:won"');
+    expect(dialogContent).toContain('value="match:lost"');
+    expect(dialogContent).toContain('value="adj:1"');
+    expect(dialogContent).toContain('value="adj:-1"');
+    expect(dialogContent).toContain('value="adj:set"');
+    expect(dialogContent).toContain('value="adj:reset"');
+    expect(dialogContent).toContain('value="summary"');
+    // Dynamic visibility toggles roll fields and Set input cleanly.
+    expect(visibilityLog).toEqual([
+      { action: "check", roll: "", setPts: "none" },
+      { action: "match:won", roll: "none", setPts: "none" },
+      { action: "adj:set", roll: "none", setPts: "" },
+      { action: "summary", roll: "none", setPts: "none" },
+    ]);
+    // Selecting summary whispers ONLY to GM without an Apply Card flag.
+    expect(env.created).toHaveLength(1);
+    expect(env.created[0]?.whisper).toEqual(["gm1"]);
+    expect(env.created[0]?.flags).toBeUndefined();
+    expect(env.created[0]?.content).toContain("Ruse Points: 8");
+    expect(env.created[0]?.content).toContain("clumsy 2");
+    expect(env.created[0]?.content).toContain("1,000 gp");
+    expect(env.created[0]?.content).toContain("30 XP");
+  });
+
+  it("lets GMs record/flip match outcomes and apply direct adjustments through GM Apply Cards even with no party actors", async () => {
+    let nextAction = "match:lost";
+    let nextSetPoints = "0";
+    let seq = 0;
+
+    const env = stubFoundryEnv({
+      isGM: true,
+      actors: [],
+      initialState: { points: 4 },
+      randomID: () => `gm-card-${++seq}`,
+      onDialog: (config) => {
+        // With no party actors, dialog still opens and allows management actions.
+        expect(config.content).toContain('name="action"');
+        return config.buttons[0]!.callback(
+          {},
+          {
+            form: {
+              elements: {
+                namedItem: (name: string) => {
+                  if (name === "action") return { value: nextAction };
+                  if (name === "setPoints") return { value: nextSetPoints };
+                  return null;
+                },
+              },
+            },
+          },
+        );
+      },
+    });
+
+    const clickHandlers: (() => Promise<void>)[] = [];
+    const cardTexts: string[] = [];
+    vi.stubGlobal("document", {
+      createElement: (tag: string) => ({
+        tag,
+        className: "",
+        textContent: "",
+        type: "",
+        disabled: false,
+        append(...children: { tag?: string; textContent?: string }[]) {
+          if (tag === "div") {
+            for (const c of children) {
+              if (c.tag === "p") cardTexts.push(c.textContent ?? "");
+            }
+          }
+        },
+        addEventListener(e: string, fn: () => Promise<void>) {
+          if (e === "click") clickHandlers.push(fn);
+        },
+      }),
+    });
+    const html = { querySelector: () => ({ append: vi.fn() }) } as unknown as HTMLElement;
+
+    const triggerAndApply = async (action: string, setPoints = "0") => {
+      nextAction = action;
+      nextSetPoints = setPoints;
+      const beforeCount = env.created.length;
+      await ruse();
+      expect(env.warnings).toEqual([]);
+      expect(env.created.length).toBe(beforeCount + 1);
+      const posted = env.created.at(-1)!;
+      expect(posted.whisper).toEqual(["gm1"]);
+      const msg: MessageLike = {
+        actor: null,
+        flags: posted.flags ?? {},
+        update: vi.fn(async () => undefined),
+      };
+      // Non-GM player sees nothing on management Apply Cards.
+      const textsBefore = cardTexts.length;
+      renderRuseCard(msg, html, false);
+      expect(cardTexts.length).toBe(textsBefore);
+
+      // GM renders card and clicks Apply.
+      renderRuseCard(msg, html, true);
+      await clickHandlers.at(-1)?.();
+      return msg;
+    };
+
+    // Record Match Outcome: Party Lost (+2 => 6).
+    await triggerAndApply("match:lost");
+    expect(env.getWorldState().points).toBe(6);
+    expect(env.getWorldState().matchOutcome).toBe("lost");
+
+    // Flip Match Outcome: Party Won (-1 from 4 => 3, not 5).
+    await triggerAndApply("match:won");
+    expect(cardTexts.at(-1)).toContain("6 → 3");
+    expect(env.getWorldState().points).toBe(3);
+    expect(env.getWorldState().matchOutcome).toBe("won");
+
+    // Direct adjustments: +1 (4), -1 (3), Set 12 (12), Reset (0).
+    await triggerAndApply("adj:1");
+    expect(env.getWorldState().points).toBe(4);
+
+    await triggerAndApply("adj:-1");
+    expect(env.getWorldState().points).toBe(3);
+
+    await triggerAndApply("adj:set", "12");
+    expect(env.getWorldState().points).toBe(12);
+
+    await triggerAndApply("adj:reset");
+    expect(env.getWorldState().points).toBe(0);
+    expect(env.getWorldState().matchOutcome).toBeUndefined();
   });
 });
