@@ -176,6 +176,16 @@ export function renderKiutuStatus(rawState?: Partial<KiutuState>): string {
   ].join("");
 }
 
+/** Escapes and formats a multi-line Chapter 2 GM summary for a whispered chat card. */
+export function renderKiutuSummaryHtml(text: string): string {
+  const esc = (s: string) => foundry.utils.escapeHTML(s);
+  return [
+    `<div class="thousands-kiutu-summary">`,
+    ...text.split("\n").map((line) => `<p>${esc(line)}</p>`),
+    `</div>`,
+  ].join("");
+}
+
 const previousLevels = new WeakMap<object, number>();
 const lastFatigueRolls = new WeakMap<object, { flagsKey: string; worldTime: number | undefined }>();
 const DEGREE_LABELS: Record<DegreeOfSuccess, string> = {
@@ -462,6 +472,14 @@ const foundryUi: StudyUi & ResearchUi & PromoteUi = {
             kiutuAction: { kind: "reset" },
           }),
         },
+        {
+          action: "kiutu-summary",
+          label: "Post GM Summary",
+          callback: (): ResearchPick => ({
+            actor: actors[0]!,
+            kiutuAction: { kind: "summary" },
+          }),
+        },
       ],
       rejectClose: false,
     });
@@ -583,6 +601,13 @@ const foundryUi: StudyUi & ResearchUi & PromoteUi = {
       content: `<p>${foundry.utils.escapeHTML(text)}</p>`,
       whisper: ChatMessage.getWhisperRecipients("GM").map((u) => u.id),
       flags: { [MODULE_ID]: { kiutu: data } },
+    }),
+  postKiutuSummary: (text) =>
+    ChatMessage.create({
+      speaker: ChatMessage.getSpeaker({ alias: "Rebuild Kiutu" }),
+      content: renderKiutuSummaryHtml(text),
+      whisper: ChatMessage.getWhisperRecipients("GM").map((u) => u.id),
+      flags: { [MODULE_ID]: { kiutuSummary: true } },
     }),
   circumstance: (label, value, slug = "research-site") =>
     new game.pf2e!.Modifier!({

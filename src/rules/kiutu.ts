@@ -370,3 +370,74 @@ export function replayKiutu(
   }
   return { state, plans };
 }
+
+/** XP awarded per Restoration Point in Chapter 2 (Book 3 p. 26). */
+export const KIUTU_RP_XP = 30;
+
+/** Maximum XP awarded from Restoration Points in Chapter 2 (Book 3 p. 26). */
+export const KIUTU_MAX_RP_XP = 150;
+
+/** XP awarded per applied Bloodsalt Practical Research success or critical success (Book 3 p. 23). */
+export const BLOODSALT_RESEARCH_XP = 10;
+
+/** Restoration Point target for +0 Chapter 2 distress-check DC adjustment (Book 3 pp. 25–26). */
+export const KIUTU_DISTRESS_RP_TARGET = 5;
+
+export type KiutuSurvivorTierId = "0" | "1-2" | "3-4" | "5+";
+
+export interface KiutuSurvivorTier {
+  id: KiutuSurvivorTierId;
+  minRp: number;
+  maxRp: number | null;
+  label: string;
+  summary: string;
+}
+
+/** Paraphrased Chapter 2 survivor outcome tiers by total Restoration Points (Book 3 pp. 25–26). */
+// prettier-ignore
+export const KIUTU_SURVIVOR_TIERS: readonly KiutuSurvivorTier[] = [
+  { id: "0", minRp: 0, maxRp: 0, label: "0 RP", summary: "No shelter restored; worst Chapter 2 survivor outcome (Book 3 pp. 25–26)." },
+  { id: "1-2", minRp: 1, maxRp: 2, label: "1–2 RP", summary: "Minimal repairs; limited survivor support in Chapter 2 (Book 3 pp. 25–26)." },
+  { id: "3-4", minRp: 3, maxRp: 4, label: "3–4 RP", summary: "Substantial repairs; most survivors endure Chapter 2 (Book 3 pp. 25–26)." },
+  { id: "5+", minRp: 5, maxRp: null, label: "5+ RP", summary: "Full restoration; best Chapter 2 survivor outcome with no distress-check DC penalty (Book 3 pp. 25–26)." },
+];
+
+export interface KiutuChapter2Summary {
+  month: number;
+  rp: number;
+  survivorTier: KiutuSurvivorTier;
+  distressDcAdjustment: number;
+  bloodsaltResearchSuccesses: number;
+  rpXp: number;
+  researchXp: number;
+  totalXp: number;
+}
+
+/** Resolves the Chapter 2 survivor outcome tier for a Restoration Point total (clamped at 0). */
+export function kiutuSurvivorTier(rawRp: number): KiutuSurvivorTier {
+  const rp =
+    typeof rawRp === "number" && Number.isFinite(rawRp) && rawRp > 0 ? Math.floor(rawRp) : 0;
+  if (rp >= 5) return KIUTU_SURVIVOR_TIERS[3]!;
+  if (rp >= 3) return KIUTU_SURVIVOR_TIERS[2]!;
+  if (rp >= 1) return KIUTU_SURVIVOR_TIERS[1]!;
+  return KIUTU_SURVIVOR_TIERS[0]!;
+}
+
+/** Computes Chapter 2 transition values (survivor tier, distress-check DC adjustment, and XP breakdown). */
+export function kiutuChapter2Summary(rawState?: Partial<KiutuState>): KiutuChapter2Summary {
+  const state = normalizeKiutuState(rawState);
+  const survivorTier = kiutuSurvivorTier(state.rp);
+  const distressDcAdjustment = Math.max(0, KIUTU_DISTRESS_RP_TARGET - state.rp);
+  const rpXp = Math.min(KIUTU_MAX_RP_XP, state.rp * KIUTU_RP_XP);
+  const researchXp = state.bloodsaltResearchSuccesses * BLOODSALT_RESEARCH_XP;
+  return {
+    month: state.month,
+    rp: state.rp,
+    survivorTier,
+    distressDcAdjustment,
+    bloodsaltResearchSuccesses: state.bloodsaltResearchSuccesses,
+    rpXp,
+    researchXp,
+    totalXp: rpXp + researchXp,
+  };
+}

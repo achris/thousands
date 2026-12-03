@@ -18,6 +18,7 @@ import {
   registerStudy,
   renderKiutuCard,
   renderKiutuStatus,
+  renderKiutuSummaryHtml,
   research,
 } from "../src/study/foundry.js";
 import {
@@ -33,6 +34,7 @@ import {
   advanceKiutuMonth,
   applyKiutuEntry,
   describeKiutuEntry,
+  formatKiutuSummary,
   kiutuEntryFromMessage,
   kiutuEntryFromOperation,
   kiutuOption,
@@ -116,6 +118,7 @@ function makeResearchUi(
     postSkip: vi.fn(async () => undefined),
     postResearch: vi.fn(async () => undefined),
     postKiutu: vi.fn<(text: string, data: KiutuFlag) => Promise<void>>(async () => undefined),
+    postKiutuSummary: vi.fn<(text: string) => Promise<void>>(async () => undefined),
     pickResearch: vi.fn(async (actors: readonly StudyActor[]) =>
       pick ? { actor: pick.actor ?? actors[0]!, ...pick } : null,
     ),
@@ -917,6 +920,80 @@ describe("Rebuild Kiutu workflow & store", () => {
     expect(store.current().bloodsaltResearchSuccesses).toBe(2);
     expect(monthParticipants(store.current(), 2)).toEqual([]);
   });
+
+  it("posts formatted Chapter 2 GM summary from live store state, reflecting rerolled Bloodsalt research and RP XP caps", async () => {
+    const { actor: nia } = makeResearchPc("pc-nia", "Nia");
+    const store = makeStore();
+
+    // Build live state: 3 RP across Rebuild Kiutu checks + 2 Bloodsalt Practical Research successes
+    for (let i = 1; i <= 3; i++) {
+      await applyKiutuEntry(
+        store,
+        kiutuEntryFromOperation(`k-${i}`, {
+          kind: "check",
+          actorId: `pc-${i}`,
+          month: 1,
+          degree: "success",
+        }),
+      );
+    }
+    const bsOpts1 = [
+      studyOption("bs-s1", "practical-research", "primary"),
+      researchSiteOption("bloodsalt"),
+      kiutuMonthOption(1),
+      "downtime",
+    ];
+    const bsOpts2 = [
+      studyOption("bs-s2", "practical-research", "primary"),
+      researchSiteOption("bloodsalt"),
+      kiutuMonthOption(2),
+      "downtime",
+    ];
+    await applyStudy(nia, entryFromMessage(makeRollMessage(bsOpts1, "success", nia))!, store);
+    await applyStudy(
+      nia,
+      entryFromMessage(makeRollMessage(bsOpts2, "criticalSuccess", nia))!,
+      store,
+    );
+
+    const ui1 = makeResearchUi({ kiutuAction: { kind: "summary" } });
+    await startResearch(nia, ui1, { kiutuStore: store });
+    expect(ui1.warn).not.toHaveBeenCalled();
+    expect(ui1.postKiutuSummary).toHaveBeenCalledTimes(1);
+    const firstSummary = ui1.postKiutuSummary.mock.calls[0]![0];
+    expect(firstSummary).toBe(formatKiutuSummary(store.read()));
+    expect(firstSummary).toContain("Restoration Points (RP): 3");
+    expect(firstSummary).toContain("3–4 RP");
+    expect(firstSummary).toContain("+2");
+    expect(firstSummary).toContain("20 XP");
+    expect(firstSummary).toContain("90 XP");
+    expect(firstSummary).toContain("110 XP");
+
+    // Reroll bs-s1 from success -> failure and add 3 more RP (6 RP total -> RP XP capped at 150 XP)
+    await applyStudy(nia, entryFromMessage(makeRollMessage(bsOpts1, "failure", nia))!, store);
+    for (let i = 4; i <= 6; i++) {
+      await applyKiutuEntry(
+        store,
+        kiutuEntryFromOperation(`k-${i}`, {
+          kind: "check",
+          actorId: `pc-${i}`,
+          month: 2,
+          degree: "success",
+        }),
+      );
+    }
+
+    const ui2 = makeResearchUi({ kiutuAction: { kind: "summary" } });
+    await startResearch(nia, ui2, { kiutuStore: store });
+    expect(ui2.postKiutuSummary).toHaveBeenCalledTimes(1);
+    const secondSummary = ui2.postKiutuSummary.mock.calls[0]![0];
+    expect(secondSummary).toContain("Restoration Points (RP): 6");
+    expect(secondSummary).toContain("5+ RP");
+    expect(secondSummary).toContain("+0");
+    expect(secondSummary).toContain("10 XP");
+    expect(secondSummary).toContain("150 XP");
+    expect(secondSummary).toContain("160 XP");
+  });
 });
 
 describe("Rebuild Kiutu Foundry adapter", () => {
@@ -1651,5 +1728,155 @@ describe("Rebuild Kiutu Foundry adapter", () => {
     expect(latestDialog).toContain("Tarek (Bloodsalt Research)");
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("Tarek"));
     expect(tarek.skills.crafting!.roll).not.toHaveBeenCalled();
+  });
+
+  it("posts a GM-whispered Chapter 2 summary card from /research Post GM Summary using live reroll-adjusted state and escapes HTML", async () => {
+    const { actor: nia } = makeResearchPc("pc-nia", "Nia");
+    const hooks: Record<string, ((...args: unknown[]) => unknown)[]> = {};
+    const createdMessages: {
+      speaker?: object;
+      content: string;
+      whisper?: string[];
+      flags?: Record<string, Record<string, unknown>>;
+    }[] = [];
+    let storedKiutu: StoredKiutuState = {};
+    let buttonAction: "research" | "kiutu-summary" = "kiutu-summary";
+    const summaryLabels: string[] = [];
+
+    const wait = vi.fn(
+      async (config: {
+        buttons: {
+          action: string;
+          label: string;
+          callback: (
+            e: unknown,
+            b: { form: { elements: { namedItem(n: string): { value: string } | null } } },
+          ) => unknown;
+        }[];
+      }) => {
+        const summaryBtn = config.buttons.find((b) => b.action === "kiutu-summary");
+        if (summaryBtn) summaryLabels.push(summaryBtn.label);
+        const target = config.buttons.find((b) => b.action === buttonAction);
+        expect(target).toBeDefined();
+        return target!.callback(null, {
+          form: { elements: { namedItem: () => ({ value: "" }) } },
+        });
+      },
+    );
+
+    vi.stubGlobal("game", {
+      user: { isGM: true, character: null },
+      actors: [nia],
+      settings: {
+        register: vi.fn(),
+        get: (_scope: string, key: string) => (key === KIUTU_STATE_KEY ? storedKiutu : undefined),
+        set: vi.fn(async (_scope: string, key: string, value: unknown) => {
+          if (key === KIUTU_STATE_KEY) storedKiutu = structuredClone(value as StoredKiutuState);
+        }),
+      },
+      modules: { get: () => ({}) },
+    });
+    vi.stubGlobal("canvas", { tokens: { controlled: [] } });
+    vi.stubGlobal("ui", { notifications: { warn: vi.fn() } });
+    const getWhisperRecipients = vi.fn((role: string) =>
+      role === "GM" ? [{ id: "gm-1" }, { id: "gm-2" }] : [],
+    );
+    vi.stubGlobal("ChatMessage", {
+      create: vi.fn(async (data: (typeof createdMessages)[number]) => {
+        createdMessages.push(data);
+      }),
+      getSpeaker: (opts: { alias?: string }) => ({ alias: opts.alias }),
+      getWhisperRecipients,
+    });
+    vi.stubGlobal("foundry", {
+      utils: {
+        randomID: () => "sum-1",
+        escapeHTML: (s: string) =>
+          s
+            .replaceAll("&", "&amp;")
+            .replaceAll("<", "&lt;")
+            .replaceAll(">", "&gt;")
+            .replaceAll('"', "&quot;"),
+      },
+      applications: { api: { DialogV2: { wait } } },
+    });
+    vi.stubGlobal("Hooks", {
+      on: (name: string, fn: (...args: unknown[]) => unknown) => {
+        (hooks[name] ??= []).push(fn);
+      },
+    });
+    vi.stubGlobal("document", { createElement: createFakeEl });
+
+    registerStudy();
+
+    // Seed live store via normal Apply flow: 2 RP + 1 Bloodsalt Practical Research Success
+    const store: KiutuStore = {
+      read: () => structuredClone(storedKiutu),
+      write: async (next) => {
+        storedKiutu = structuredClone(next);
+      },
+    };
+    await applyKiutuEntry(
+      store,
+      kiutuEntryFromOperation("k-1", {
+        kind: "check",
+        actorId: "pc-1",
+        month: 1,
+        degree: "success",
+      }),
+    );
+    await applyKiutuEntry(
+      store,
+      kiutuEntryFromOperation("k-2", {
+        kind: "check",
+        actorId: "pc-2",
+        month: 1,
+        degree: "success",
+      }),
+    );
+    const bsOpts = [
+      studyOption("bs-1", "practical-research", "primary"),
+      researchSiteOption("bloodsalt"),
+      kiutuMonthOption(1),
+      "downtime",
+    ];
+    await applyStudy(nia, entryFromMessage(makeRollMessage(bsOpts, "success", nia))!, store);
+
+    buttonAction = "kiutu-summary";
+    await research(nia, { activity: "kiutu" });
+
+    expect(summaryLabels).toEqual(["Post GM Summary"]);
+    expect(getWhisperRecipients).toHaveBeenCalledWith("GM");
+    expect(createdMessages).toHaveLength(1);
+    const msg1 = createdMessages[0]!;
+    expect(msg1.whisper).toEqual(["gm-1", "gm-2"]);
+    expect(msg1.content).toContain("Restoration Points (RP): 2");
+    expect(msg1.content).toContain("1–2 RP");
+    expect(msg1.content).toContain("+3");
+    expect(msg1.content).toContain("10 XP Bloodsalt Practical Research");
+    expect(msg1.content).toContain("60 XP Rebuild Kiutu");
+    expect(msg1.content).toContain("70 XP total");
+
+    // Rendering the whispered summary message does not attach any stray Apply Card
+    const summaryEl = createFakeEl("div");
+    hooks.renderChatMessageHTML?.[0]?.(
+      { flags: msg1.flags ?? {}, update: vi.fn(async () => undefined) },
+      summaryEl,
+    );
+    expect(summaryEl.children).toHaveLength(0);
+
+    // Reroll Bloodsalt Practical Research from success -> failure and post summary again -> reflects 0 research XP
+    await applyStudy(nia, entryFromMessage(makeRollMessage(bsOpts, "failure", nia))!, store);
+    await research(nia, { activity: "kiutu" });
+    expect(createdMessages).toHaveLength(2);
+    const msg2 = createdMessages[1]!;
+    expect(msg2.whisper).toEqual(["gm-1", "gm-2"]);
+    expect(msg2.content).toContain("0 XP Bloodsalt Practical Research");
+    expect(msg2.content).toContain("60 XP total");
+
+    // Escapes dynamically interpolated characters in summary HTML via foundry.utils.escapeHTML
+    const escaped = renderKiutuSummaryHtml('Line <1> & "quote"\nLine 2');
+    expect(escaped).toContain("&lt;1&gt; &amp; &quot;quote&quot;");
+    expect(escaped).not.toContain("<1>");
   });
 });

@@ -1,6 +1,10 @@
 import { MODULE_ID } from "../constants.js";
 import {
+  BLOODSALT_RESEARCH_XP,
+  KIUTU_MAX_RP_XP,
+  KIUTU_RP_XP,
   KIUTU_SKILLS,
+  kiutuChapter2Summary,
   normalizeKiutuState,
   planKiutu,
   replayKiutu,
@@ -176,4 +180,24 @@ export async function resetKiutu(store: KiutuStore, id: string): Promise<KiutuSt
   const op: KiutuOperation = { kind: "reset" };
   await applyKiutuEntry(store, { id, key: kiutuOpKey(op), op });
   return normalizeKiutuState(store.read());
+}
+
+/** Formats the GM-only Chapter 2 Rebuild Kiutu summary from party Bloodsalt/Kiutu state. */
+export function formatKiutuSummary(rawState?: Partial<KiutuState>): string {
+  const summary = kiutuChapter2Summary(rawState);
+  const dcNote =
+    summary.distressDcAdjustment > 0
+      ? `+${summary.distressDcAdjustment} (+1 per RP below 5)`
+      : "+0 (5+ RP reached)";
+  const researchLabel =
+    summary.bloodsaltResearchSuccesses === 1
+      ? "1 success"
+      : `${summary.bloodsaltResearchSuccesses} successes`;
+  return [
+    "Book 3: Rebuild Kiutu — Chapter 2 Summary (pp. 23, 25–26)",
+    `Restoration Points (RP): ${summary.rp}`,
+    `Survivor outcome tier: ${summary.survivorTier.label} — ${summary.survivorTier.summary}`,
+    `Chapter 2 distress-check DC adjustment: ${dcNote}`,
+    `XP breakdown: ${summary.researchXp} XP Bloodsalt Practical Research (${researchLabel} × ${BLOODSALT_RESEARCH_XP} XP) + ${summary.rpXp} XP Rebuild Kiutu (${summary.rp} RP × ${KIUTU_RP_XP} XP, max ${KIUTU_MAX_RP_XP} XP) = ${summary.totalXp} XP total`,
+  ].join("\n");
 }
