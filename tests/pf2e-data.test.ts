@@ -14,8 +14,10 @@ import {
   BRANCHES,
   BRANCH_IDS,
   INFLUENCE_FIGURES,
+  PF2E_CONDITION_UUIDS,
   RUSE_SKILLS,
   RUSE_TRAITS,
+  buildWorkneshRuseEffect,
   type Activity,
 } from "../src/rules/index.js";
 
@@ -34,7 +36,8 @@ interface PackItem {
     prerequisites?: { value: { value: string }[] };
     rules?: unknown[];
     subfeatures?: { proficiencies?: { spellcasting?: { rank?: number } } };
-    traits: { rarity: string; value: string[]; traditions?: string[] };
+    traits?: { rarity?: string; value: string[]; traditions?: string[] };
+    value?: { isValued?: boolean; value?: number | null };
   };
 }
 
@@ -42,6 +45,7 @@ let pf2eVersion: string;
 let zipPath: string;
 let featsById: Map<string, PackItem>;
 let unlocksByUuid: Map<string, PackItem>;
+let conditionsByUuid: Map<string, PackItem>;
 let adventureActions: PackItem[];
 let actions: PackItem[];
 let langEn: { PF2E: Record<string, unknown> & { Skill: Record<string, string> } };
@@ -71,6 +75,9 @@ beforeAll(async () => {
     (["packs/equipment.json", "packs/spells.json", "packs/class-features.json"] as const).flatMap(
       (p) => readZipJson<PackItem[]>(p).map((item) => [item._stats.compendiumSource, item]),
     ),
+  );
+  conditionsByUuid = new Map(
+    readZipJson<PackItem[]>("packs/conditions.json").map((c) => [c._stats.compendiumSource, c]),
   );
   adventureActions = readZipJson<PackItem[]>("packs/adventure-specific-actions.json");
   actions = readZipJson<PackItem[]>("packs/actions.json");
@@ -118,7 +125,7 @@ describe("real PF2e system data", () => {
       ] as const) {
         expect(f.system.level?.value).toBe(lvl);
         expect(["class", "skill"]).toContain(f.system.category);
-        expect(f.system.traits.value).toContain("archetype");
+        expect(f.system.traits?.value).toContain("archetype");
       }
     }
 
@@ -187,16 +194,37 @@ describe("real PF2e system data", () => {
       expect(item, `${slug} (${uuid})`).toBeDefined();
       expect(item?.name).toBe(label);
       expect(item?.system.slug ?? sluggify(item?.name ?? "")).toBe(slug);
-      expect(item?.system.traits.rarity).toBe("uncommon");
+      expect(item?.system.traits?.rarity).toBe("uncommon");
     }
 
     const cantrips = new Map(
       [...unlocksByUuid.values()]
-        .filter((item) => item.system.traits.value.includes("cantrip"))
+        .filter((item) => item.system.traits?.value.includes("cantrip"))
         .map((item) => [item.name, item]),
     );
     for (const { cantrip, tradition } of Object.values(ORIENTATION_SYMBOLS)) {
-      expect(cantrips.get(cantrip)?.system.traits.traditions, cantrip).toContain(tradition);
+      expect(cantrips.get(cantrip)?.system.traits?.traditions, cantrip).toContain(tradition);
+    }
+  });
+
+  it("verifies Clumsy and Enfeebled condition UUIDs and PF2E_SCHEMA_VERSION for effect-worknesh-combat-ruse", () => {
+    for (const [slug, uuid] of Object.entries(PF2E_CONDITION_UUIDS)) {
+      const cond = conditionsByUuid.get(uuid);
+      expect(cond, `${slug} (${uuid})`).toBeDefined();
+      expect(cond?.type).toBe("condition");
+      expect(cond?._stats.compendiumSource).toBe(uuid);
+      expect(cond?._stats.systemVersion).toBe(pf2eVersion);
+      expect(cond?.system.slug ?? sluggify(cond?.name ?? "")).toBe(slug);
+      expect(cond?.system._migration.version).toBe(PF2E_SCHEMA_VERSION);
+      expect(cond?.system.value?.isValued).toBe(true);
+    }
+
+    const effect = buildWorkneshRuseEffect(4);
+    expect(effect.system._migration.version).toBe(PF2E_SCHEMA_VERSION);
+    for (const rule of effect.system.rules) {
+      const cond = conditionsByUuid.get(rule.uuid);
+      expect(cond, rule.uuid).toBeDefined();
+      expect(cond?.type).toBe("condition");
     }
   });
 });

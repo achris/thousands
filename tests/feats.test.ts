@@ -22,6 +22,7 @@ import {
   BRANCH_IDS,
   MAX_BRANCH_LEVEL,
   RANKS,
+  RUSE_EFFECT_SLUG,
   STUDENTS,
   STUDENT_IDS,
   benefitAtLevel,
@@ -96,6 +97,10 @@ describe("academia bonus feat items", () => {
     expect(CLASSROOM_ADVANTAGE_FEATS).toHaveLength(STUDENT_IDS.length);
     expect(BENEFIT_FEATS).toHaveLength(BRANCH_IDS.length * BENEFITS.length);
     expect(ACADEMIA_FEATS).toHaveLength(130);
+    expect(ACADEMIA_FEATS.some((item) => item.system.slug === RUSE_EFFECT_SLUG)).toBe(false);
+    expect(ACADEMIA_FEATS.some((item) => /worknesh|combat-ruse/i.test(item.system.slug))).toBe(
+      false,
+    );
 
     const ids = new Set<string>();
     const names = new Set<string>();

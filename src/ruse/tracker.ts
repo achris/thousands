@@ -2,23 +2,27 @@ import { MODULE_ID } from "../constants.js";
 import {
   RUSE_BONUS_XP_THRESHOLD,
   RUSE_DEFAULT_DC,
+  RUSE_EFFECT_MAX_VALUE,
+  RUSE_EFFECT_SLUG,
   RUSE_SKILLS,
   RUSE_TRAITS,
+  buildWorkneshRuseEffect,
   formatGp,
   formatRuseMatchOutcome,
   isRuseMatchOutcome,
   isRuseSkill,
   planRuse,
+  ruseConditionValue,
   ruseMatchDelta,
   rusePoints,
   ruseTier,
   type DegreeOfSuccess,
   type RuseAdjustChange,
+  type RuseConditionValue,
   type RuseMatchOutcome,
   type RuseOperation,
   type RuseState,
 } from "../rules/index.js";
-import type { MessageLike } from "../study/chat.js";
 import type { StatisticLike } from "../study/roll.js";
 
 /** Stable deterministic history ID for the exhibition match outcome record. */
@@ -39,6 +43,33 @@ export interface RuseActor {
   type?: string;
   isOwner?: boolean;
   skills: Record<string, RuseStatistic>;
+}
+
+export interface RuseEffectItem {
+  id: string;
+  type?: string;
+  system: {
+    slug?: string | null;
+    badge?: { type?: string; value?: number | null } | null;
+  };
+  update?(data: Record<string, unknown>): Promise<unknown>;
+}
+
+export interface RuseEffectTarget {
+  id?: string;
+  uuid?: string;
+  name: string;
+  type?: string;
+  items: Iterable<RuseEffectItem>;
+  createEmbeddedDocuments(type: "Item", sources: object[]): Promise<unknown>;
+  deleteEmbeddedDocuments(type: "Item", ids: string[]): Promise<unknown>;
+  updateEmbeddedDocuments?(type: "Item", updates: object[]): Promise<unknown>;
+}
+
+export interface RuseMessageLike {
+  flags: Record<string, Record<string, unknown> | undefined>;
+  actor?: unknown;
+  update(data: Record<string, unknown>): Promise<unknown>;
 }
 
 export interface AppliedRuseRecord {
@@ -63,6 +94,21 @@ export interface RuseFlag {
   op: RuseOperation;
 }
 
+export interface RuseEffectFlag {
+  kind: "effect";
+  id: string;
+  value: RuseConditionValue;
+  targetName: string;
+  targetId?: string;
+  targetUuid?: string;
+}
+
+export interface RuseEffectEntry extends RuseEffectFlag {
+  applied: boolean;
+}
+
+export type RuseMessageFlag = RuseFlag | RuseEffectFlag;
+
 export interface RuseEntry {
   id: string;
   key: string;
@@ -86,6 +132,10 @@ export type RusePick =
       change: RuseAdjustChange;
     }
   | {
+      mode: "effect";
+      target?: RuseEffectTarget;
+    }
+  | {
       mode: "summary";
     };
 
@@ -94,9 +144,14 @@ export interface RuseUi {
     actors: readonly RuseActor[];
     isGM: boolean;
     state?: StoredRuseState;
+    effectTargets?: readonly RuseEffectTarget[];
   }): Promise<RusePick | null>;
   warn(text: string): void;
-  postRuse(text: string, data?: RuseFlag, actor?: RuseActor): Promise<unknown>;
+  postRuse(
+    text: string,
+    data?: RuseMessageFlag,
+    actor?: RuseActor | RuseEffectTarget,
+  ): Promise<unknown>;
   newId(): string;
 }
 
@@ -171,7 +226,7 @@ function opKey(op: RuseOperation): string {
   return "adjust:reset";
 }
 
-export function ruseEntryFromMessage(message: MessageLike): RuseEntry | null {
+export function ruseEntryFromMessage(message: RuseMessageLike): RuseEntry | null {
   const flag = message.flags[MODULE_ID]?.ruse as RuseFlag | undefined;
   if (flag && typeof flag.id === "string" && isRuseOperation(flag.op)) {
     return { id: flag.id, key: opKey(flag.op), op: flag.op };
@@ -187,6 +242,169 @@ export function ruseEntryFromMessage(message: MessageLike): RuseEntry | null {
     ...(parsed.skill ? { skill: parsed.skill } : {}),
   };
   return { id: parsed.id, key: opKey(op), op };
+}
+
+function isRuseConditionValue(value: unknown): value is RuseConditionValue {
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= 0 &&
+    value <= RUSE_EFFECT_MAX_VALUE
+  );
+}
+
+export function isRuseEffectFlag(value: unknown): value is RuseEffectFlag {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Partial<RuseEffectFlag>;
+  return (
+    candidate.kind === "effect" &&
+    typeof candidate.id === "string" &&
+    isRuseConditionValue(candidate.value) &&
+    typeof candidate.targetName === "string"
+  );
+}
+
+export function isRuseEffectTarget(value: unknown): value is RuseEffectTarget {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Partial<RuseEffectTarget>;
+  return (
+    typeof candidate.name === "string" &&
+    candidate.items != null &&
+    typeof candidate.createEmbeddedDocuments === "function" &&
+    typeof candidate.deleteEmbeddedDocuments === "function"
+  );
+}
+
+/** Returns all owned `effect-worknesh-combat-ruse` items on the actor, leaving other conditions untouched. */
+export function findRuseEffectItems(actor: Pick<RuseEffectTarget, "items">): RuseEffectItem[] {
+  return [...actor.items].filter(
+    (item) =>
+      item.system.slug === RUSE_EFFECT_SLUG && (item.type === undefined || item.type === "effect"),
+  );
+}
+
+/** Returns the actor's active `effect-worknesh-combat-ruse` counter badge value, or 0 if absent. */
+export function getRuseEffectValue(actor: Pick<RuseEffectTarget, "items">): number {
+  const existing = findRuseEffectItems(actor)[0];
+  const raw = existing?.system.badge?.value;
+  return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 0;
+}
+
+/**
+ * Idempotently sets an actor's `effect-worknesh-combat-ruse` counter badge (1–4) or removes it at 0.
+ * Never mutates or deletes unrelated `clumsy` or `enfeebled` conditions.
+ */
+export async function applyWorkneshRuseEffect(
+  actor: RuseEffectTarget,
+  value: RuseConditionValue,
+): Promise<{ changed: boolean; summary: string }> {
+  const existing = findRuseEffectItems(actor);
+  if (value === 0) {
+    if (existing.length === 0) {
+      return {
+        changed: false,
+        summary: `${actor.name} has no active Worknesh Combat Ruse effect.`,
+      };
+    }
+    await actor.deleteEmbeddedDocuments(
+      "Item",
+      existing.map((item) => item.id),
+    );
+    return {
+      changed: true,
+      summary: `Removed Worknesh Combat Ruse from ${actor.name}.`,
+    };
+  }
+
+  if (existing.length === 1) {
+    const current = existing[0]!;
+    if (current.system.badge?.value === value) {
+      return {
+        changed: false,
+        summary: `${actor.name} already has Worknesh Combat Ruse (clumsy ${value}, enfeebled ${value}).`,
+      };
+    }
+    if (current.update) {
+      await current.update({ "system.badge.value": value });
+      return {
+        changed: true,
+        summary: `Updated Worknesh Combat Ruse on ${actor.name} to clumsy ${value}, enfeebled ${value}.`,
+      };
+    }
+    if (actor.updateEmbeddedDocuments) {
+      await actor.updateEmbeddedDocuments("Item", [
+        { _id: current.id, "system.badge.value": value },
+      ]);
+      return {
+        changed: true,
+        summary: `Updated Worknesh Combat Ruse on ${actor.name} to clumsy ${value}, enfeebled ${value}.`,
+      };
+    }
+  }
+
+  if (existing.length > 0) {
+    await actor.deleteEmbeddedDocuments(
+      "Item",
+      existing.map((item) => item.id),
+    );
+  }
+  await actor.createEmbeddedDocuments("Item", [buildWorkneshRuseEffect(value)]);
+  return {
+    changed: true,
+    summary: `Applied Worknesh Combat Ruse (clumsy ${value}, enfeebled ${value}) to ${actor.name}.`,
+  };
+}
+
+export function ruseEffectEntryFromMessage(message: RuseMessageLike): RuseEffectEntry | null {
+  const mod = message.flags[MODULE_ID];
+  const flag = mod?.ruseEffect;
+  if (!isRuseEffectFlag(flag)) return null;
+  return {
+    ...flag,
+    applied: typeof mod?.appliedAt === "number",
+  };
+}
+
+export function describeRuseEffectEntry(
+  actor: Pick<RuseEffectTarget, "name" | "items">,
+  entry: RuseEffectEntry,
+): { text: string; done: boolean } {
+  const existing = findRuseEffectItems(actor);
+  if (entry.applied) {
+    const label =
+      entry.value > 0
+        ? `Worknesh Combat Ruse (clumsy ${entry.value}, enfeebled ${entry.value}) on ${actor.name}`
+        : `removed Worknesh Combat Ruse from ${actor.name}`;
+    return { text: `applied (${label}).`, done: true };
+  }
+  if (entry.value === 0) {
+    if (existing.length === 0) {
+      return {
+        text: `${actor.name} has no active Worknesh Combat Ruse effect (0 Ruse condition value).`,
+        done: true,
+      };
+    }
+    return {
+      text: `Remove Worknesh Combat Ruse from ${actor.name} (0 Ruse condition value).`,
+      done: false,
+    };
+  }
+  if (existing.length === 1 && existing[0]!.system.badge?.value === entry.value) {
+    return {
+      text: `${actor.name} already has Worknesh Combat Ruse (clumsy ${entry.value}, enfeebled ${entry.value}).`,
+      done: true,
+    };
+  }
+  if (existing.length > 0) {
+    return {
+      text: `Update Worknesh Combat Ruse on ${actor.name} to clumsy ${entry.value}, enfeebled ${entry.value}.`,
+      done: false,
+    };
+  }
+  return {
+    text: `Apply Worknesh Combat Ruse (clumsy ${entry.value}, enfeebled ${entry.value}) to ${actor.name}.`,
+    done: false,
+  };
 }
 
 function findRecordIndex(history: readonly AppliedRuseRecord[], entry: RuseEntry): number {
@@ -315,7 +533,7 @@ export async function startRuse(
   actors: readonly RuseActor[],
   store: RuseStore,
   ui: RuseUi,
-  options?: { isGM?: boolean },
+  options?: { isGM?: boolean; effectTargets?: readonly RuseEffectTarget[] },
 ): Promise<void> {
   const isGM = options?.isGM === true;
   if (!isGM && actors.length === 0) {
@@ -326,6 +544,9 @@ export async function startRuse(
     actors,
     isGM,
     ...(state !== undefined ? { state } : {}),
+    ...(isGM && options?.effectTargets !== undefined
+      ? { effectTargets: options.effectTargets }
+      : {}),
   });
   if (!picked) return;
   if (!isGM && picked.mode !== "check") {
@@ -333,6 +554,28 @@ export async function startRuse(
   }
   if (picked.mode === "summary") {
     await ui.postRuse(formatRuseSummary(store.read()));
+    return;
+  }
+  if (picked.mode === "effect") {
+    const target = picked.target ?? options?.effectTargets?.[0];
+    if (!target) {
+      return ui.warn("Select or target an actor to post the Chapter 3 Ruse Effect.");
+    }
+    const points = rusePoints(store.read());
+    const value = ruseConditionValue(points);
+    const flag: RuseEffectFlag = {
+      kind: "effect",
+      id: ui.newId(),
+      value,
+      targetName: target.name,
+      ...(target.id ? { targetId: target.id } : {}),
+      ...(target.uuid ? { targetUuid: target.uuid } : {}),
+    };
+    const text =
+      value > 0
+        ? `Chapter 3 Ruse Effect for ${target.name} (${points} Ruse Points): clumsy ${value} and enfeebled ${value}.`
+        : `Chapter 3 Ruse Effect for ${target.name} (${points} Ruse Points): none (0 — removes active Combat Ruse effect).`;
+    await ui.postRuse(text, flag, target);
     return;
   }
   if (picked.mode === "match") {
