@@ -5,7 +5,14 @@ import {
   monthParticipants,
   type DegreeOfSuccess,
 } from "../src/rules/index.js";
-import type { MessageLike } from "../src/study/chat.js";
+import {
+  applyStudy,
+  featFor,
+  levelOption,
+  type ItemLike,
+  type StudyFlags,
+} from "../src/study/academia.js";
+import { describeEntry, entryFromMessage, type MessageLike } from "../src/study/chat.js";
 import {
   KIUTU_STATE_KEY,
   registerStudy,
@@ -14,7 +21,10 @@ import {
   research,
 } from "../src/study/foundry.js";
 import {
+  kiutuMonthOption,
+  researchSiteOption,
   startResearch,
+  studyOption,
   type ResearchPick,
   type ResearchUi,
   type StudyActor,
@@ -24,6 +34,7 @@ import {
   applyKiutuEntry,
   describeKiutuEntry,
   kiutuEntryFromMessage,
+  kiutuEntryFromOperation,
   kiutuOption,
   parseKiutuOption,
   type KiutuStore,
@@ -32,30 +43,64 @@ import {
 
 afterEach(() => vi.unstubAllGlobals());
 
-function makePc(id = "pc-1", name = "Initiate PC") {
+function makePc(id = "pc-1", name = "Initiate PC", initialFlags: StudyFlags = {}) {
   const skill = (slug: string, label: string) => ({
     slug,
     label,
     roll: vi.fn(async () => undefined),
   });
+  let studyFlag: StudyFlags = structuredClone(initialFlags);
+  const items: ItemLike[] = [];
   const actor: StudyActor = {
     id,
     name,
     type: "character",
     level: 9,
-    items: [], // No rank feat (defaults to initiate) and no branch feat!
+    items, // No rank feat (defaults to initiate) and no branch feat!
     skills: {
       athletics: skill("athletics", "Athletics"),
       crafting: skill("crafting", "Crafting"),
       society: skill("society", "Society"),
       arcana: skill("arcana", "Arcana"),
+      diplomacy: skill("diplomacy", "Diplomacy"),
     },
-    getFlag: () => undefined,
-    setFlag: vi.fn(async () => undefined),
-    createEmbeddedDocuments: vi.fn(async () => []),
-    deleteEmbeddedDocuments: vi.fn(async () => []),
+    getFlag: (_scope: string, key: string) =>
+      key === "study" ? structuredClone(studyFlag) : undefined,
+    setFlag: vi.fn(async (_scope: string, key: string, value: unknown) => {
+      if (key === "study") studyFlag = structuredClone(value as StudyFlags);
+    }),
+    createEmbeddedDocuments: vi.fn(async (_type: "Item", sources: object[]) => {
+      for (const source of sources as { _id?: string; system?: { slug?: string } }[]) {
+        items.push({
+          id: source._id ?? `item-${items.length + 1}`,
+          system: { slug: source.system?.slug ?? null },
+        });
+      }
+      return [];
+    }),
+    deleteEmbeddedDocuments: vi.fn(async (_type: "Item", ids: string[]) => {
+      for (const removeId of ids) {
+        const idx = items.findIndex((item) => item.id === removeId);
+        if (idx >= 0) items.splice(idx, 1);
+      }
+      return [];
+    }),
   };
-  return { actor };
+  return { actor, flags: () => studyFlag, items };
+}
+
+function makeResearchPc(id = "pc-res", name = "Conversant PC", initialFlags: StudyFlags = {}) {
+  const pc = makePc(id, name, initialFlags);
+  const feats = [
+    featFor("academia:rank:conversant"),
+    featFor("academia:branch:primary:uzunjati"),
+    featFor(levelOption("uzunjati", 1)),
+    featFor(levelOption("uzunjati", 2)),
+  ];
+  for (const feat of feats) {
+    pc.items.push({ id: feat._id, system: { slug: feat.system.slug } });
+  }
+  return pc;
 }
 
 function makeResearchUi(
@@ -160,7 +205,13 @@ describe("Rebuild Kiutu workflow & store", () => {
     expect(await applyKiutuEntry(store, firstEntry)).toBe(true);
     expect(store.current().rp).toBe(1);
     expect(hasNextMonthBonus(store.current(), 1)).toBe(true);
-    expect(store.current().base).toEqual({ month: 1, rp: 0, critsByMonth: {}, participation: {} });
+    expect(store.current().base).toEqual({
+      month: 1,
+      rp: 0,
+      critsByMonth: {},
+      participation: {},
+      bloodsaltResearchSuccesses: 0,
+    });
     expect(store.current().history).toHaveLength(1);
     expect(describeKiutuEntry(store.read(), firstEntry)).toEqual({
       text: "applied (Restoration Points 0 → 1 (+1); +1 circumstance bonus to Rebuild Kiutu checks next month).",
@@ -209,7 +260,13 @@ describe("Rebuild Kiutu workflow & store", () => {
     expect(ui.warn).not.toHaveBeenCalled();
     expect(ui.pickResearch).toHaveBeenCalledWith([actor], {
       initialActivity: "kiutu",
-      kiutuState: { month: 2, rp: 1, critsByMonth: {}, participation: {} },
+      kiutuState: {
+        month: 2,
+        rp: 1,
+        critsByMonth: {},
+        participation: {},
+        bloodsaltResearchSuccesses: 0,
+      },
     });
     expect(actor.skills.crafting!.roll).toHaveBeenCalledWith({
       dc: 24,
@@ -331,6 +388,323 @@ describe("Rebuild Kiutu workflow & store", () => {
       traits: ["downtime"],
       extraRollOptions: [kiutuOption("k-m4", 4, "pc-1"), "downtime"],
     });
+  });
+
+  it("blocks a second Bloodsalt/Kiutu activity in the same month across all three activity types, allows other sites, and unlocks on Next Month", async () => {
+    const { actor: nia } = makeResearchPc("pc-nia", "Nia");
+    const { actor: tarek } = makeResearchPc("pc-tarek", "Tarek");
+    const { actor: cara } = makeResearchPc("pc-cara", "Cara");
+    const store = makeStore();
+
+    // Record one Month 1 participation of each type in the party store
+    await applyKiutuEntry(
+      store,
+      kiutuEntryFromOperation("m1-kiutu", {
+        kind: "check",
+        actorId: "pc-nia",
+        actorName: "Nia",
+        month: 1,
+        degree: "success",
+      }),
+    );
+    await applyKiutuEntry(
+      store,
+      kiutuEntryFromOperation("m1-bloodsalt", {
+        kind: "bloodsalt-research",
+        actorId: "pc-tarek",
+        actorName: "Tarek",
+        month: 1,
+        degree: "success",
+      }),
+    );
+    await applyKiutuEntry(
+      store,
+      kiutuEntryFromOperation("m1-skip", {
+        kind: "downtime-skip",
+        actorId: "pc-cara",
+        actorName: "Cara",
+        month: 1,
+      }),
+    );
+
+    // Nia (did Rebuild Kiutu) is blocked from Bloodsalt Practical Research AND a second Rebuild Kiutu
+    const niaBloodsaltUi = makeResearchUi({
+      activity: "practical-research",
+      kind: "primary",
+      site: "bloodsalt",
+      skill: "diplomacy",
+    });
+    await startResearch(nia, niaBloodsaltUi, { kiutuStore: store });
+    expect(niaBloodsaltUi.warn).toHaveBeenCalledWith(expect.stringContaining("Nia"));
+    expect(niaBloodsaltUi.warn).toHaveBeenCalledWith(expect.stringContaining("Rebuild Kiutu"));
+    expect(nia.skills.diplomacy!.roll).not.toHaveBeenCalled();
+
+    const niaKiutuUi = makeResearchUi({ activity: "kiutu", skill: "athletics" });
+    await startResearch(nia, niaKiutuUi, { kiutuStore: store });
+    expect(niaKiutuUi.warn).toHaveBeenCalledWith(expect.stringContaining("Month 1"));
+    expect(nia.skills.athletics!.roll).not.toHaveBeenCalled();
+
+    // Non-Bloodsalt Practical Research is NOT blocked by the Bloodsalt monthly lock
+    const niaOsibuUi = makeResearchUi({
+      activity: "practical-research",
+      kind: "primary",
+      site: "osibu",
+      skill: "diplomacy",
+    });
+    await startResearch(nia, niaOsibuUi, { kiutuStore: store });
+    expect(niaOsibuUi.warn).not.toHaveBeenCalled();
+    expect(nia.skills.diplomacy!.roll).toHaveBeenCalledTimes(1);
+
+    // Tarek (did Bloodsalt Practical Research) is blocked from Rebuild Kiutu and Bloodsalt direct outcome
+    const tarekKiutuUi = makeResearchUi({ activity: "kiutu", skill: "crafting" });
+    await startResearch(tarek, tarekKiutuUi, { kiutuStore: store });
+    expect(tarekKiutuUi.warn).toHaveBeenCalledWith(expect.stringContaining("Bloodsalt Research"));
+    expect(tarek.skills.crafting!.roll).not.toHaveBeenCalled();
+
+    const tarekDirectUi = makeResearchUi({
+      activity: "practical-research",
+      kind: "primary",
+      site: "bloodsalt",
+      outcome: "success",
+    });
+    await startResearch(tarek, tarekDirectUi, { kiutuStore: store });
+    expect(tarekDirectUi.warn).toHaveBeenCalledWith(expect.stringContaining("Tarek"));
+    expect(tarekDirectUi.postResearch).not.toHaveBeenCalled();
+
+    // Cara (used Bloodsalt Downtime Skip) is blocked from both Rebuild Kiutu and Bloodsalt Practical Research
+    const caraKiutuUi = makeResearchUi({ activity: "kiutu", skill: "society" });
+    await startResearch(cara, caraKiutuUi, { kiutuStore: store });
+    expect(caraKiutuUi.warn).toHaveBeenCalledWith(expect.stringContaining("Downtime Skip"));
+    expect(cara.skills.society!.roll).not.toHaveBeenCalled();
+
+    const caraBloodsaltUi = makeResearchUi({
+      activity: "practical-research",
+      kind: "primary",
+      site: "bloodsalt",
+      skill: "diplomacy",
+    });
+    await startResearch(cara, caraBloodsaltUi, { kiutuStore: store });
+    expect(caraBloodsaltUi.warn).toHaveBeenCalledWith(expect.stringContaining("Downtime Skip"));
+    expect(cara.skills.diplomacy!.roll).not.toHaveBeenCalled();
+
+    // Rerolling Nia's existing Month 1 Rebuild Kiutu check (same action ID) replaces history without tripping the lock
+    const rerolled = kiutuEntryFromMessage(
+      makeRollMessage([kiutuOption("m1-kiutu", 1, "pc-nia"), "downtime"], "criticalSuccess", nia),
+    )!;
+    expect(await applyKiutuEntry(store, rerolled)).toBe(true);
+    expect(hasNextMonthBonus(store.current(), 1)).toBe(true);
+
+    // Advancing to Month 2 unlocks fresh slots for Nia, Tarek, and Cara
+    await advanceKiutuMonth(store, "nm-2");
+    const niaM2Ui = makeResearchUi({
+      activity: "practical-research",
+      kind: "primary",
+      site: "bloodsalt",
+      skill: "diplomacy",
+    });
+    await startResearch(nia, niaM2Ui, { kiutuStore: store });
+    expect(niaM2Ui.warn).not.toHaveBeenCalled();
+    expect(nia.skills.diplomacy!.roll).toHaveBeenCalledTimes(2);
+
+    const tarekM2Ui = makeResearchUi({ activity: "kiutu", skill: "crafting" });
+    await startResearch(tarek, tarekM2Ui, { kiutuStore: store });
+    expect(tarekM2Ui.warn).not.toHaveBeenCalled();
+    expect(tarek.skills.crafting!.roll).toHaveBeenCalledTimes(1);
+
+    const caraM2Ui = makeResearchUi({ activity: "kiutu", skill: "society" });
+    await startResearch(cara, caraM2Ui, { kiutuStore: store });
+    expect(caraM2Ui.warn).not.toHaveBeenCalled();
+    expect(cara.skills.society!.roll).toHaveBeenCalledTimes(1);
+  });
+
+  it("posts a Rebuild Kiutu Downtime Skip Apply Card when skipDowntime is set, preserves Study Skip, and records monthly participation idempotently", async () => {
+    // Unrelated Study Skip (skipNext) alone does NOT block Rebuild Kiutu
+    const { actor: studySkipped } = makePc("pc-study-skip", "Sora", { skipNext: true });
+    const store = makeStore({ month: 2, rp: 1 });
+    const rollUi = makeResearchUi({ activity: "kiutu", skill: "athletics" }, "k-roll-1");
+    await startResearch(studySkipped, rollUi, { kiutuStore: store });
+    expect(rollUi.postSkip).not.toHaveBeenCalled();
+    expect(studySkipped.skills.athletics!.roll).toHaveBeenCalledTimes(1);
+
+    // Character with BOTH skipDowntime and skipNext starting Rebuild Kiutu gets a kiutu-tagged skip card
+    const { actor, flags } = makePc("pc-skip", "Kofi", { skipDowntime: true, skipNext: true });
+    const skipUi = makeResearchUi({ activity: "kiutu", skill: "crafting" }, "k-skip-1");
+    await startResearch(actor, skipUi, { kiutuStore: store });
+    expect(actor.skills.crafting!.roll).not.toHaveBeenCalled();
+    expect(skipUi.postSkip).toHaveBeenCalledWith(actor, "k-skip-1", "kiutu", 2);
+
+    // Message parsing & preview
+    const skipMsg: MessageLike = {
+      actor,
+      flags: { thousands: { skip: "k-skip-1", skipActivity: "kiutu", skipMonth: 2 } },
+      update: vi.fn(async () => undefined),
+    };
+    const skipEntry = entryFromMessage(skipMsg)!;
+    expect(skipEntry).toEqual({ id: "k-skip-1", activity: "kiutu", degree: "skipped", month: 2 });
+    expect(describeEntry(actor, skipEntry)).toEqual({
+      text: "this Rebuild Kiutu opportunity is skipped and the pending Downtime Skip is cleared.",
+      done: false,
+    });
+
+    // Applying clears skipDowntime, preserves skipNext, and records Month 2 downtime-skip slot
+    expect(await applyStudy(actor, skipEntry, store)).toBe(true);
+    expect(flags()).toMatchObject({ skipDowntime: false, skipNext: true });
+    expect(monthParticipants(store.current(), 2)).toEqual([
+      { actorId: "pc-skip", actorName: "Kofi", activity: "downtime-skip" },
+    ]);
+    expect(describeEntry(actor, skipEntry).done).toBe(true);
+
+    // Duplicate Apply is an idempotent no-op
+    store.write.mockClear();
+    expect(await applyStudy(actor, skipEntry, store)).toBe(false);
+    expect(store.write).not.toHaveBeenCalled();
+
+    // Kofi is now blocked from starting another Bloodsalt/Kiutu activity in Month 2
+    const blockedUi = makeResearchUi({ activity: "kiutu", skill: "society" }, "k-after-skip");
+    await startResearch(actor, blockedUi, { kiutuStore: store });
+    expect(blockedUi.warn).toHaveBeenCalledWith(expect.stringContaining("Downtime Skip"));
+    expect(actor.skills.society!.roll).not.toHaveBeenCalled();
+
+    // Bloodsalt Practical Research skip card also carries month and records downtime-skip on Apply
+    const { actor: resActor, flags: resFlags } = makeResearchPc("pc-bs-skip", "Mina", {
+      skipDowntime: true,
+      skipNext: true,
+    });
+    const bsSkipUi = makeResearchUi(
+      { activity: "practical-research", kind: "primary", site: "bloodsalt", skill: "diplomacy" },
+      "bs-skip-1",
+    );
+    await startResearch(resActor, bsSkipUi, { kiutuStore: store });
+    expect(resActor.skills.diplomacy!.roll).not.toHaveBeenCalled();
+    expect(bsSkipUi.postSkip).toHaveBeenCalledWith(resActor, "bs-skip-1", "practical-research", 2);
+
+    const bsSkipEntry = entryFromMessage({
+      actor: resActor,
+      flags: {
+        thousands: { skip: "bs-skip-1", skipActivity: "practical-research", skipMonth: 2 },
+      },
+      update: vi.fn(async () => undefined),
+    })!;
+    expect(await applyStudy(resActor, bsSkipEntry, store)).toBe(true);
+    expect(resFlags()).toMatchObject({ skipDowntime: false, skipNext: true });
+    expect(monthParticipants(store.current(), 2)).toContainEqual({
+      actorId: "pc-bs-skip",
+      actorName: "Mina",
+      activity: "downtime-skip",
+    });
+  });
+
+  it("synchronizes Bloodsalt Practical Research participation and success counts into kiutuStore and recalculates cleanly on reroll", async () => {
+    const { actor: nia, flags: niaFlags } = makeResearchPc("pc-nia", "Nia");
+    const { actor: tarek } = makeResearchPc("pc-tarek", "Tarek");
+    const store = makeStore();
+
+    // Rolled Bloodsalt Practical Research carries original action ID + kiutuMonthOption
+    const rollUi = makeResearchUi(
+      { activity: "practical-research", kind: "primary", site: "bloodsalt", skill: "diplomacy" },
+      "bs-1",
+    );
+    await startResearch(nia, rollUi, { kiutuStore: store });
+    const expectedOptions = [
+      studyOption("bs-1", "practical-research", "primary"),
+      researchSiteOption("bloodsalt"),
+      kiutuMonthOption(1),
+      "downtime",
+    ];
+    expect(nia.skills.diplomacy!.roll).toHaveBeenCalledWith(
+      expect.objectContaining({ extraRollOptions: expectedOptions }),
+    );
+
+    // Apply rolled Success -> records Month 1 participation and 1 Bloodsalt research success
+    const successEntry = entryFromMessage(makeRollMessage(expectedOptions, "success", nia))!;
+    expect(successEntry.month).toBe(1);
+    expect(await applyStudy(nia, successEntry, store)).toBe(true);
+    expect(store.current().bloodsaltResearchSuccesses).toBe(1);
+    expect(monthParticipants(store.current(), 1)).toEqual([
+      { actorId: "pc-nia", actorName: "Nia", activity: "bloodsalt-research" },
+    ]);
+
+    // Duplicate Apply is a no-op
+    store.write.mockClear();
+    expect(await applyStudy(nia, successEntry, store)).toBe(false);
+    expect(store.write).not.toHaveBeenCalled();
+
+    // Direct-outcome Bloodsalt Practical Research (Critical Failure) records participation, 0 research successes, and sets skipDowntime
+    const directUi = makeResearchUi(
+      {
+        activity: "practical-research",
+        kind: "primary",
+        site: "bloodsalt",
+        outcome: "criticalFailure",
+      },
+      "bs-2",
+    );
+    await startResearch(tarek, directUi, { kiutuStore: store });
+    expect(directUi.postResearch).toHaveBeenCalledWith(
+      tarek,
+      expect.objectContaining({
+        id: "bs-2",
+        site: "bloodsalt",
+        degree: "criticalFailure",
+        month: 1,
+      }),
+    );
+    const critFailEntry = entryFromMessage({
+      actor: tarek,
+      flags: {
+        thousands: {
+          research: {
+            id: "bs-2",
+            kind: "primary",
+            site: "bloodsalt",
+            degree: "criticalFailure",
+            month: 1,
+          },
+        },
+      },
+      update: vi.fn(async () => undefined),
+    })!;
+    expect(await applyStudy(tarek, critFailEntry, store)).toBe(true);
+    expect(store.current().bloodsaltResearchSuccesses).toBe(1);
+    expect(monthParticipants(store.current(), 1)).toHaveLength(2);
+
+    // Non-Bloodsalt Practical Research does NOT mutate kiutuStore
+    store.write.mockClear();
+    const osibuEntry = entryFromMessage({
+      actor: nia,
+      flags: {
+        thousands: {
+          research: { id: "os-1", kind: "primary", site: "osibu", degree: "success" },
+        },
+      },
+      update: vi.fn(async () => undefined),
+    })!;
+    expect(await applyStudy(nia, osibuEntry, store)).toBe(true);
+    expect(store.write).not.toHaveBeenCalled();
+    expect(store.current().bloodsaltResearchSuccesses).toBe(1);
+
+    // Advance to Month 2, then reroll Nia's Month 1 Bloodsalt check from success -> failure
+    // (same action ID & month preserved in PF2e extraRollOptions; does NOT pollute Month 2 or trip the lock)
+    await advanceKiutuMonth(store, "nm-2");
+    const rerolledFail = entryFromMessage(makeRollMessage(expectedOptions, "failure", nia))!;
+    expect(await applyStudy(nia, rerolledFail, store)).toBe(true);
+    expect(store.current().bloodsaltResearchSuccesses).toBe(0);
+    expect(monthParticipants(store.current(), 2)).toEqual([]);
+    expect(monthParticipants(store.current(), 1)).toHaveLength(2);
+
+    // Rerolling Nia's Month 1 check from failure -> criticalSuccess adds it back cleanly
+    const rerolledCrit = entryFromMessage(
+      makeRollMessage(expectedOptions, "criticalSuccess", nia),
+    )!;
+    expect(await applyStudy(nia, rerolledCrit, store)).toBe(true);
+    expect(store.current().bloodsaltResearchSuccesses).toBe(1);
+    expect(niaFlags().skipDowntime).toBeFalsy();
+
+    // Rerolling Tarek's Month 1 critFailure -> success clears skipDowntime and raises count to 2
+    const tarekReroll = { ...critFailEntry, degree: "success" as const };
+    expect(await applyStudy(tarek, tarekReroll, store)).toBe(true);
+    expect(store.current().bloodsaltResearchSuccesses).toBe(2);
+    expect(monthParticipants(store.current(), 2)).toEqual([]);
   });
 });
 
@@ -679,5 +1053,190 @@ describe("Rebuild Kiutu Foundry adapter", () => {
     expect(html).toContain("&lt;Alice&gt; (Rebuild Kiutu)");
     expect(html).toContain("Bob (Bloodsalt Research)");
     expect(html).toContain("Cara (Downtime Skip)");
+  });
+
+  it("wires Rebuild Kiutu Downtime Skip cards, Bloodsalt Practical Research sync & rerolls, and cross-activity monthly lock through the Foundry adapter", async () => {
+    const { actor: nia } = makeResearchPc("pc-nia", "Nia");
+    const { actor: tarek } = makeResearchPc("pc-tarek", "Tarek");
+    const { actor: cara, flags: caraFlags } = makePc("pc-cara", "Cara <Skip>", {
+      skipDowntime: true,
+      skipNext: true,
+    });
+    const hooks: Record<string, ((...args: unknown[]) => unknown)[]> = {};
+    const createdMessages: {
+      actor?: StudyActor;
+      content: string;
+      flags: Record<string, Record<string, unknown>>;
+    }[] = [];
+    let storedKiutu: StoredKiutuState = {};
+    let idSeq = 0;
+    const warn = vi.fn();
+    const dialogContents: string[] = [];
+    const fields: Record<string, string> = {
+      activity: "kiutu",
+      actor: "0",
+      site: "",
+      kind: "primary",
+      skill: "athletics",
+      dc: "24",
+      outcome: "",
+      note: "",
+    };
+    const wait = vi.fn(
+      async (config: {
+        content: string;
+        buttons: {
+          action: string;
+          callback: (
+            e: unknown,
+            b: { form: { elements: { namedItem(n: string): { value: string } | null } } },
+          ) => unknown;
+        }[];
+      }) => {
+        dialogContents.push(config.content);
+        return config.buttons
+          .find((b) => b.action === "research")!
+          .callback(null, {
+            form: {
+              elements: { namedItem: (name: string) => ({ value: fields[name] ?? "" }) },
+            },
+          });
+      },
+    );
+
+    vi.stubGlobal("game", {
+      user: { isGM: true, character: null },
+      actors: [nia, tarek, cara],
+      settings: {
+        register: vi.fn(),
+        get: (_scope: string, key: string) => (key === KIUTU_STATE_KEY ? storedKiutu : undefined),
+        set: vi.fn(async (_scope: string, key: string, value: unknown) => {
+          if (key === KIUTU_STATE_KEY) storedKiutu = structuredClone(value as StoredKiutuState);
+        }),
+      },
+      modules: { get: () => ({}) },
+    });
+    vi.stubGlobal("canvas", { tokens: { controlled: [] } });
+    vi.stubGlobal("ui", { notifications: { warn } });
+    vi.stubGlobal("ChatMessage", {
+      create: vi.fn(
+        async (data: {
+          speaker?: { actor?: StudyActor };
+          content: string;
+          flags: Record<string, Record<string, unknown>>;
+        }) => {
+          createdMessages.push({
+            actor: data.speaker?.actor,
+            content: data.content,
+            flags: data.flags,
+          });
+        },
+      ),
+      getSpeaker: (opts: { actor?: StudyActor }) => ({ actor: opts.actor }),
+    });
+    vi.stubGlobal("foundry", {
+      utils: {
+        randomID: () => `adp-${++idSeq}`,
+        escapeHTML: (s: string) =>
+          s
+            .replaceAll("&", "&amp;")
+            .replaceAll("<", "&lt;")
+            .replaceAll(">", "&gt;")
+            .replaceAll('"', "&quot;"),
+      },
+      applications: { api: { DialogV2: { wait } } },
+    });
+    vi.stubGlobal("Hooks", {
+      on: (name: string, fn: (...args: unknown[]) => unknown) => {
+        (hooks[name] ??= []).push(fn);
+      },
+    });
+    vi.stubGlobal("document", { createElement: createFakeEl });
+
+    registerStudy();
+
+    // 1. Cara (pending skipDowntime + skipNext) starts Rebuild Kiutu -> posts kiutu-tagged Downtime Skip card
+    fields.activity = "kiutu";
+    fields.actor = "0";
+    await research(cara, { activity: "kiutu" });
+    expect(createdMessages).toHaveLength(1);
+    expect(createdMessages[0]!.content).toBe(
+      "<p>Cara &lt;Skip&gt; must skip this Rebuild Kiutu opportunity after a critical failure.</p>",
+    );
+    expect(createdMessages[0]!.flags).toEqual({
+      thousands: { skip: "adp-1", skipActivity: "kiutu", skipMonth: 1 },
+    });
+
+    // Render Cara's skip card -> exactly ONE Apply Card prefixed with "Rebuild Kiutu:"
+    const skipMsg: MessageLike = {
+      actor: cara,
+      flags: createdMessages[0]!.flags,
+      update: vi.fn(async () => undefined),
+    };
+    const skipHtml = createFakeEl("div");
+    hooks.renderChatMessageHTML?.[0]?.(skipMsg, skipHtml);
+    expect(skipHtml.children).toHaveLength(1);
+    expect(skipHtml.children[0]!.children[0]!.textContent).toBe(
+      "Rebuild Kiutu: this Rebuild Kiutu opportunity is skipped and the pending Downtime Skip is cleared.",
+    );
+    await skipHtml.children[0]!.children[1]!.click();
+    expect(caraFlags()).toMatchObject({ skipDowntime: false, skipNext: true });
+    expect(storedKiutu.participation?.[1]?.["pc-cara"]).toEqual({
+      actorId: "pc-cara",
+      actorName: "Cara <Skip>",
+      activity: "downtime-skip",
+    });
+
+    // 2. Nia applies a Rebuild Kiutu check via renderChatMessageHTML
+    const kiutuMsg = makeRollMessage(
+      [kiutuOption("adp-k1", 1, "pc-nia"), "downtime"],
+      "success",
+      nia,
+    );
+    const kiutuHtml = createFakeEl("div");
+    hooks.renderChatMessageHTML?.[0]?.(kiutuMsg, kiutuHtml);
+    await kiutuHtml.children[0]!.children[1]!.click();
+
+    // 3. Tarek rolls Bloodsalt Practical Research, applies Success -> syncs participation + bloodsaltResearchSuccesses = 1
+    fields.activity = "practical-research";
+    fields.site = "bloodsalt";
+    fields.skill = "diplomacy";
+    fields.dc = "16";
+    fields.outcome = "";
+    await research(tarek);
+    const rollArgs = (tarek.skills.diplomacy!.roll as ReturnType<typeof vi.fn>).mock
+      .calls[0]![0] as {
+      extraRollOptions: string[];
+    };
+    expect(rollArgs.extraRollOptions).toContain(kiutuMonthOption(1));
+    const bsMsg = makeRollMessage(rollArgs.extraRollOptions, "success", tarek);
+    const bsHtml = createFakeEl("div");
+    hooks.renderChatMessageHTML?.[0]?.(bsMsg, bsHtml);
+    expect(bsHtml.children).toHaveLength(1);
+    await bsHtml.children[0]!.children[1]!.click();
+    expect(storedKiutu.bloodsaltResearchSuccesses).toBe(1);
+    expect(storedKiutu.participation?.[1]?.["pc-tarek"]).toEqual({
+      actorId: "pc-tarek",
+      actorName: "Tarek",
+      activity: "bloodsalt-research",
+    });
+
+    // 4. Rerolling Tarek's Bloodsalt Practical Research to Failure cleanly reverts bloodsaltResearchSuccesses to 0
+    const bsRerollMsg = makeRollMessage(rollArgs.extraRollOptions, "failure", tarek);
+    const bsRerollHtml = createFakeEl("div");
+    hooks.renderChatMessageHTML?.[0]?.(bsRerollMsg, bsRerollHtml);
+    await bsRerollHtml.children[0]!.children[1]!.click();
+    expect(storedKiutu.bloodsaltResearchSuccesses).toBe(0);
+
+    // 5. Re-opening /research shows all three participation types in GM status and blocks Tarek from a 2nd Month 1 activity
+    fields.activity = "kiutu";
+    fields.skill = "crafting";
+    await research(tarek, { activity: "kiutu" });
+    const latestDialog = dialogContents[dialogContents.length - 1]!;
+    expect(latestDialog).toContain("Cara &lt;Skip&gt; (Downtime Skip)");
+    expect(latestDialog).toContain("Nia (Rebuild Kiutu)");
+    expect(latestDialog).toContain("Tarek (Bloodsalt Research)");
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("Tarek"));
+    expect(tarek.skills.crafting!.roll).not.toHaveBeenCalled();
   });
 });

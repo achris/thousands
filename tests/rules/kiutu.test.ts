@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  KIUTU_ACTIVITY_LABELS,
   KIUTU_DC,
   KIUTU_MONTHS,
   KIUTU_SKILLS,
+  actorParticipation,
   hasNextMonthBonus,
   isKiutuBonusActive,
   isKiutuSkill,
@@ -24,7 +26,18 @@ describe("Rebuild Kiutu rules", () => {
     expect(isKiutuSkill("crafting")).toBe(true);
     expect(isKiutuSkill("society")).toBe(true);
     expect(isKiutuSkill("arcana")).toBe(false);
-    expect(normalizeKiutuState()).toEqual({ month: 1, rp: 0, critsByMonth: {}, participation: {} });
+    expect(KIUTU_ACTIVITY_LABELS).toEqual({
+      kiutu: "Rebuild Kiutu",
+      "bloodsalt-research": "Bloodsalt Research",
+      "downtime-skip": "Downtime Skip",
+    });
+    expect(normalizeKiutuState()).toEqual({
+      month: 1,
+      rp: 0,
+      critsByMonth: {},
+      participation: {},
+      bloodsaltResearchSuccesses: 0,
+    });
   });
 
   it("plans check outcomes across all four degrees of success with spoiler-free summaries", () => {
@@ -212,5 +225,100 @@ describe("Rebuild Kiutu rules", () => {
       { kind: "next-month" },
     ]);
     expect(isKiutuBonusActive(stillHasCrit.state)).toBe(true);
+  });
+
+  it("tracks per-month participation across all three activity types and replays Bloodsalt Practical Research success counts", () => {
+    const base = normalizeKiutuState();
+    const ops: KiutuOperation[] = [
+      { kind: "check", actorId: "a1", actorName: "Nia", month: 1, degree: "success" },
+      {
+        kind: "bloodsalt-research",
+        actorId: "a2",
+        actorName: "Tarek",
+        month: 1,
+        degree: "criticalSuccess",
+      },
+      { kind: "downtime-skip", actorId: "a3", actorName: "Cara", month: 1 },
+      {
+        kind: "bloodsalt-research",
+        actorId: "a4",
+        actorName: "Dara",
+        month: 1,
+        degree: "failure",
+      },
+      { kind: "next-month" },
+      {
+        kind: "bloodsalt-research",
+        actorId: "a1",
+        actorName: "Nia",
+        month: 2,
+        degree: "success",
+      },
+    ];
+    const replayed = replayKiutu(base, ops);
+    expect(replayed.state.rp).toBe(1);
+    expect(replayed.state.month).toBe(2);
+    expect(replayed.state.bloodsaltResearchSuccesses).toBe(2);
+
+    // Month 1 records all three activity types without clobbering RP
+    expect(actorParticipation(replayed.state, "a1", 1)).toEqual({
+      actorId: "a1",
+      actorName: "Nia",
+      activity: "kiutu",
+    });
+    expect(actorParticipation(replayed.state, "a2", 1)).toEqual({
+      actorId: "a2",
+      actorName: "Tarek",
+      activity: "bloodsalt-research",
+    });
+    expect(actorParticipation(replayed.state, "a3", 1)).toEqual({
+      actorId: "a3",
+      actorName: "Cara",
+      activity: "downtime-skip",
+    });
+
+    // Current month (Month 2) unlocks fresh slots for actors who only acted in Month 1
+    expect(actorParticipation(replayed.state, "a1")).toEqual({
+      actorId: "a1",
+      actorName: "Nia",
+      activity: "bloodsalt-research",
+    });
+    expect(actorParticipation(replayed.state, "a2")).toBeNull();
+    expect(actorParticipation(replayed.state, "a3")).toBeNull();
+
+    // Rerolling a2's Bloodsalt research from criticalSuccess -> criticalFailure decrements the count;
+    // rerolling a4 from failure -> success increments it back.
+    const rerolledLoss = replayKiutu(base, [
+      ops[0]!,
+      {
+        kind: "bloodsalt-research",
+        actorId: "a2",
+        actorName: "Tarek",
+        month: 1,
+        degree: "criticalFailure",
+      },
+      ops[2]!,
+      ops[3]!,
+      ops[4]!,
+      ops[5]!,
+    ]);
+    expect(rerolledLoss.state.bloodsaltResearchSuccesses).toBe(1);
+    expect(actorParticipation(rerolledLoss.state, "a2", 1)?.activity).toBe("bloodsalt-research");
+
+    const rerolledGain = replayKiutu(base, [
+      ops[0]!,
+      ops[1]!,
+      ops[2]!,
+      {
+        kind: "bloodsalt-research",
+        actorId: "a4",
+        actorName: "Dara",
+        month: 1,
+        degree: "success",
+      },
+      ops[4]!,
+      ops[5]!,
+    ]);
+    expect(rerolledGain.state.bloodsaltResearchSuccesses).toBe(3);
   });
 });

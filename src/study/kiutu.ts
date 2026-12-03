@@ -67,13 +67,21 @@ export function kiutuSkillChoices(actor: StudyActor): StatisticLike[] {
   return KIUTU_SKILLS.flatMap((slug) => (actor.skills[slug] ? [actor.skills[slug]] : []));
 }
 
-function kiutuOpKey(op: KiutuOperation): string {
+export function kiutuOpKey(op: KiutuOperation): string {
   switch (op.kind) {
     case "check":
       return `check:${op.actorId}:${op.month}:${op.degree}`;
+    case "downtime-skip":
+      return `downtime-skip:${op.actorId}:${op.month}`;
+    case "bloodsalt-research":
+      return `bloodsalt-research:${op.actorId}:${op.month}:${op.degree}`;
     case "next-month":
       return "next-month";
   }
+}
+
+export function kiutuEntryFromOperation(id: string, op: KiutuOperation): KiutuEntry {
+  return { id, key: kiutuOpKey(op), op };
 }
 
 /** Extracts a Rebuild Kiutu entry from a PF2e roll message or module flag. */

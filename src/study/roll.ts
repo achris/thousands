@@ -1,9 +1,11 @@
 import {
   BRANCHES,
+  KIUTU_ACTIVITY_LABELS,
   KIUTU_DC,
   MAX_BRANCH_LEVEL,
   RESEARCH_SITES,
   STUDENTS,
+  actorParticipation,
   applyStudyOutcome,
   canDoActivity,
   cramCheckCount,
@@ -20,6 +22,7 @@ import {
   type BranchId,
   type BranchKind,
   type DegreeOfSuccess,
+  type KiutuParticipationActivity,
   type KiutuState,
   type ResearchSiteId,
 } from "../rules/index.js";
@@ -67,7 +70,12 @@ export interface StudyUi {
     notes?: readonly string[],
   ): Promise<{ activity: StudyActivity; choice: CheckChoice } | null>;
   warn(text: string): void;
-  postSkip(actor: StudyActor, id: string, activity?: "practical-research"): Promise<unknown>;
+  postSkip(
+    actor: StudyActor,
+    id: string,
+    activity?: "practical-research" | "kiutu",
+    month?: number,
+  ): Promise<unknown>;
   setting(key: StudySetting): boolean;
   newId(): string;
 }
@@ -77,6 +85,7 @@ export const STUDY_OPTION =
   /^thousands:study:([\w-]+):(?:(fatigue)|(?:(study|cram|practical-research):)?(primary|secondary))$/;
 export const RESEARCH_NOTE_PREFIX = "thousands:research-note:";
 const RESEARCH_SITE_PREFIX = "thousands:research-site:";
+const KIUTU_MONTH_PREFIX = "thousands:kiutu-month:";
 
 /** Roll option that marks a check as a Study, Cram, or Practical Research roll; PF2e carries it over to rerolls. */
 export const studyOption = (id: string, activity: StudyActivity, kind: BranchKind) =>
@@ -102,6 +111,15 @@ export function parseResearchSiteOption(
   return { site, ...(flag === "no-telepathy" ? { telepathy: false as const } : {}) };
 }
 
+/** Roll option carrying the Bloodsalt downtime month on a Bloodsalt Practical Research check across PF2e rerolls. */
+export const kiutuMonthOption = (month: number) => `${KIUTU_MONTH_PREFIX}${month}`;
+
+export function parseKiutuMonthOption(option: string): number | null {
+  if (!option.startsWith(KIUTU_MONTH_PREFIX)) return null;
+  const month = Number(option.slice(KIUTU_MONTH_PREFIX.length));
+  return Number.isInteger(month) && month >= 1 ? month : null;
+}
+
 /** Roll option that marks a flat check as a Cram daily fatigue roll. */
 export const fatigueOption = (id: string) => `thousands:study:${id}:fatigue`;
 
@@ -111,6 +129,7 @@ export interface ResearchFlag {
   degree: DegreeOfSuccess;
   site?: ResearchSiteId;
   telepathy?: boolean;
+  month?: number;
   check?: string;
   dc?: number;
   note?: string;
@@ -330,6 +349,14 @@ function validateResearchActor(actor: StudyActor, ui: ResearchUi): AcademiaState
   return state;
 }
 
+function participationWarning(
+  actorName: string,
+  month: number,
+  activity: KiutuParticipationActivity,
+): string {
+  return `${actorName} already participated in Month ${month} (${KIUTU_ACTIVITY_LABELS[activity]}). Only one Bloodsalt downtime activity is allowed per month; advance to the next month first.`;
+}
+
 /** Runs Practical Research or Rebuild Kiutu: GM picks character, activity, and check options. */
 export async function startResearch(
   actors: StudyActor | readonly StudyActor[],
@@ -358,7 +385,18 @@ export async function startResearch(
     return;
   }
   const activity: ResearchActivity = picked.activity ?? "practical-research";
+  const kiutu = options?.kiutuStore ? normalizeKiutuState(options.kiutuStore.read()) : undefined;
+  const actorId = picked.actor.id ?? picked.actor.name;
   if (activity === "kiutu") {
+    const prior = kiutu ? actorParticipation(kiutu, actorId) : null;
+    if (prior && kiutu) {
+      return ui.warn(participationWarning(picked.actor.name, kiutu.month, prior.activity));
+    }
+    const kiutuState = kiutu ?? normalizeKiutuState();
+    if (readState(picked.actor).flags.skipDowntime) {
+      await ui.postSkip(picked.actor, ui.newId(), "kiutu", kiutuState.month);
+      return;
+    }
     const statistic =
       picked.skill && isKiutuSkill(picked.skill) ? picked.actor.skills[picked.skill] : undefined;
     if (!statistic) {
@@ -366,24 +404,33 @@ export async function startResearch(
     }
     const dc =
       picked.dc !== undefined && Number.isFinite(picked.dc) && picked.dc > 0 ? picked.dc : KIUTU_DC;
-    const kiutu = normalizeKiutuState(options?.kiutuStore?.read());
     const id = ui.newId();
-    const actorId = picked.actor.id ?? picked.actor.name;
     await statistic.roll({
       dc,
       label: `Rebuild Kiutu (${statistic.label})`,
-      ...(isKiutuBonusActive(kiutu)
+      ...(isKiutuBonusActive(kiutuState)
         ? { modifiers: [ui.circumstance("Rebuild Kiutu (previous month)", 1, "rebuild-kiutu")] }
         : {}),
       traits: ["downtime"],
-      extraRollOptions: [kiutuOption(id, kiutu.month, actorId), "downtime"],
+      extraRollOptions: [kiutuOption(id, kiutuState.month, actorId), "downtime"],
     });
     return;
   }
   const state = validateResearchActor(picked.actor, ui);
   if (!state) return;
+  const { site } = picked;
+  if (site === "bloodsalt" && kiutu) {
+    const prior = actorParticipation(kiutu, actorId);
+    if (prior) {
+      return ui.warn(participationWarning(picked.actor.name, kiutu.month, prior.activity));
+    }
+  }
   if (state.flags.skipDowntime) {
-    await ui.postSkip(picked.actor, ui.newId(), "practical-research");
+    if (kiutu) {
+      await ui.postSkip(picked.actor, ui.newId(), "practical-research", kiutu.month);
+    } else {
+      await ui.postSkip(picked.actor, ui.newId(), "practical-research");
+    }
     return;
   }
   const kind = picked.kind;
@@ -392,7 +439,6 @@ export async function startResearch(
     return ui.warn(`${picked.actor.name} has no ${kind ?? "selected"} branch feat.`);
   }
   const note = picked.note?.trim() || undefined;
-  const { site } = picked;
   const info = site && RESEARCH_SITES[site];
   const telepathy = info?.needsTelepathy && picked.telepathy === false ? false : undefined;
   const tally = site && siteTally(Object.values(state.flags.applied ?? {}), site);
@@ -407,6 +453,7 @@ export async function startResearch(
       degree: picked.outcome,
       ...(site ? { site } : {}),
       ...(telepathy === false ? { telepathy } : {}),
+      ...(site === "bloodsalt" && kiutu ? { month: kiutu.month } : {}),
       ...(check ? { check } : {}),
       ...(dc !== undefined ? { dc } : {}),
       ...(note ? { note } : {}),
@@ -425,6 +472,7 @@ export async function startResearch(
     extraRollOptions: [
       studyOption(id, "practical-research", kind),
       ...(site ? [researchSiteOption(site, telepathy)] : []),
+      ...(site === "bloodsalt" && kiutu ? [kiutuMonthOption(kiutu.month)] : []),
       ...(note ? [researchNoteOption(note)] : []),
       "downtime",
     ],
