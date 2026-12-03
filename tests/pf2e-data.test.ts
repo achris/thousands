@@ -76,6 +76,7 @@ beforeAll(async () => {
       (p) => readZipJson<PackItem[]>(p).map((item) => [item._stats.compendiumSource, item]),
     ),
   );
+  // Note: Foundry UUIDs use `Compendium.pf2e.conditionitems.Item.<id>`, while the zip entry is `packs/conditions.json`.
   conditionsByUuid = new Map(
     readZipJson<PackItem[]>("packs/conditions.json").map((c) => [c._stats.compendiumSource, c]),
   );
