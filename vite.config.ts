@@ -4,8 +4,25 @@ import { resolve } from "node:path";
 import type { Plugin } from "vite";
 import { defineConfig } from "vitest/config";
 import { ACADEMIA_FEATS, PACK_ID, type PF2eFeatSource } from "./src/feats/index.js";
+import { MACRO_PACK_ID, THOUSANDS_MACROS, type FoundryMacroSource } from "./src/macros/index.js";
 
-/** Copies the manifest, license, stylesheet, and language files into dist/ and builds the compendium pack. */
+const LEVEL_OPTS = { keyEncoding: "utf8", valueEncoding: "json" } as const;
+
+async function writeCompendiumPack<T extends { _id: string }>(
+  packId: string,
+  sublevel: string,
+  docs: readonly T[],
+): Promise<void> {
+  const packDir = resolve("dist", "packs", packId);
+  rmSync(packDir, { recursive: true, force: true });
+  mkdirSync(packDir, { recursive: true });
+  const db = new ClassicLevel<string, T>(packDir, LEVEL_OPTS);
+  const docsDb = db.sublevel<string, T>(sublevel, LEVEL_OPTS);
+  await docsDb.batch(docs.map((doc) => ({ type: "put", key: doc._id, value: doc })));
+  await db.close();
+}
+
+/** Copies the manifest, license, stylesheet, and language files into dist/ and builds the compendium packs. */
 function copyStaticFiles(): Plugin {
   const statics = ["module.json", "LICENSE", "styles", "lang"];
   return {
@@ -15,16 +32,8 @@ function copyStaticFiles(): Plugin {
       for (const entry of statics) {
         cpSync(resolve(entry), resolve("dist", entry), { recursive: true });
       }
-      const packDir = resolve("dist", "packs", PACK_ID);
-      rmSync(packDir, { recursive: true, force: true });
-      mkdirSync(packDir, { recursive: true });
-      const opts = { keyEncoding: "utf8", valueEncoding: "json" } as const;
-      const db = new ClassicLevel<string, PF2eFeatSource>(packDir, opts);
-      const itemsDb = db.sublevel<string, PF2eFeatSource>("items", opts);
-      await itemsDb.batch(
-        ACADEMIA_FEATS.map((feat) => ({ type: "put", key: feat._id, value: feat })),
-      );
-      await db.close();
+      await writeCompendiumPack<PF2eFeatSource>(PACK_ID, "items", ACADEMIA_FEATS);
+      await writeCompendiumPack<FoundryMacroSource>(MACRO_PACK_ID, "macros", THOUSANDS_MACROS);
     },
   };
 }
