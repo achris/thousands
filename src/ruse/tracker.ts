@@ -1,17 +1,28 @@
 import { MODULE_ID } from "../constants.js";
 import {
+  RUSE_BONUS_XP_THRESHOLD,
   RUSE_DEFAULT_DC,
   RUSE_SKILLS,
   RUSE_TRAITS,
+  formatGp,
+  formatRuseMatchOutcome,
+  isRuseMatchOutcome,
   isRuseSkill,
   planRuse,
+  ruseMatchDelta,
   rusePoints,
+  ruseTier,
   type DegreeOfSuccess,
+  type RuseAdjustChange,
+  type RuseMatchOutcome,
   type RuseOperation,
   type RuseState,
 } from "../rules/index.js";
 import type { MessageLike } from "../study/chat.js";
 import type { StatisticLike } from "../study/roll.js";
+
+/** Stable deterministic history ID for the exhibition match outcome record. */
+export const RUSE_MATCH_OUTCOME_ID = "match-outcome";
 
 export type RuseStatistic = Omit<StatisticLike, "roll"> & {
   roll(args: {
@@ -58,13 +69,25 @@ export interface RuseEntry {
   op: RuseOperation;
 }
 
-export type RusePick = {
-  mode: "check";
-  actor?: RuseActor;
-  skill?: string;
-  dc?: number;
-  allSkills?: boolean;
-};
+export type RusePick =
+  | {
+      mode: "check";
+      actor?: RuseActor;
+      skill?: string;
+      dc?: number;
+      allSkills?: boolean;
+    }
+  | {
+      mode: "match";
+      outcome: RuseMatchOutcome;
+    }
+  | {
+      mode: "adjust";
+      change: RuseAdjustChange;
+    }
+  | {
+      mode: "summary";
+    };
 
 export interface RuseUi {
   pickRuse(args: {
@@ -90,10 +113,27 @@ function isDegree(value: unknown): value is DegreeOfSuccess {
   return typeof value === "string" && DEGREES.has(value);
 }
 
+function isRuseAdjustChange(value: unknown): value is RuseAdjustChange {
+  if (!value || typeof value !== "object") return false;
+  const c = value as { mode?: unknown; amount?: unknown; value?: unknown };
+  if (c.mode === "reset") return true;
+  if (c.mode === "delta") return typeof c.amount === "number" && Number.isFinite(c.amount);
+  if (c.mode === "set") return typeof c.value === "number" && Number.isFinite(c.value);
+  return false;
+}
+
 function isRuseOperation(op: unknown): op is RuseOperation {
   if (!op || typeof op !== "object") return false;
-  const candidate = op as { kind?: unknown; degree?: unknown };
-  return candidate.kind === "check" && isDegree(candidate.degree);
+  const candidate = op as {
+    kind?: unknown;
+    degree?: unknown;
+    outcome?: unknown;
+    change?: unknown;
+  };
+  if (candidate.kind === "check") return isDegree(candidate.degree);
+  if (candidate.kind === "match") return isRuseMatchOutcome(candidate.outcome);
+  if (candidate.kind === "adjust") return isRuseAdjustChange(candidate.change);
+  return false;
 }
 
 /** Encodes a Combat Ruse check action ID into a PF2e roll option carried across rerolls. */
@@ -124,7 +164,11 @@ export function ruseSkillChoices(actor: RuseActor, allSkills = false): RuseStati
 }
 
 function opKey(op: RuseOperation): string {
-  return `check:${op.degree}`;
+  if (op.kind === "check") return `check:${op.degree}`;
+  if (op.kind === "match") return `match:${op.outcome}`;
+  if (op.change.mode === "delta") return `adjust:delta:${Math.trunc(op.change.amount)}`;
+  if (op.change.mode === "set") return `adjust:set:${Math.max(0, Math.trunc(op.change.value))}`;
+  return "adjust:reset";
 }
 
 export function ruseEntryFromMessage(message: MessageLike): RuseEntry | null {
@@ -145,22 +189,32 @@ export function ruseEntryFromMessage(message: MessageLike): RuseEntry | null {
   return { id: parsed.id, key: opKey(op), op };
 }
 
-export function describeRuseEntry(
-  state: StoredRuseState,
-  entry: RuseEntry,
-): { text: string; done: boolean } {
-  const prev = state.history?.find((r) => r.id === entry.id);
-  if (prev?.key === entry.key)
-    return { text: `applied (${prev.summary.replace(/\.$/, "")}).`, done: true };
-  if (prev) return { text: "the result changed; Apply replaces the old one.", done: false };
-  return { text: planRuse(state, entry.op).summary, done: false };
+function findRecordIndex(history: readonly AppliedRuseRecord[], entry: RuseEntry): number {
+  if (entry.op.kind === "match") {
+    let lastResetIdx = -1;
+    for (let i = history.length - 1; i >= 0; i--) {
+      const op = history[i]!.op;
+      if (op.kind === "adjust" && op.change.mode === "reset") {
+        lastResetIdx = i;
+        break;
+      }
+    }
+    for (let i = history.length - 1; i > lastResetIdx; i--) {
+      if (history[i]!.id === entry.id) return i;
+    }
+    return -1;
+  }
+  return history.findIndex((r) => r.id === entry.id);
 }
 
 function stripHistoryMeta(state: StoredRuseState): RuseState {
-  return state.points !== undefined ? { points: rusePoints(state) } : {};
+  return {
+    ...(state.points !== undefined ? { points: rusePoints(state) } : {}),
+    ...(state.matchOutcome !== undefined ? { matchOutcome: state.matchOutcome } : {}),
+  };
 }
 
-/** Replays applied entries chronologically from base so rerolling an earlier entry preserves later changes. */
+/** Replays applied entries chronologically from base so rerolling or revising an earlier entry preserves later changes. */
 function replayRuse(
   base: RuseState,
   entries: readonly { id: string; key: string; op: RuseOperation }[],
@@ -175,6 +229,34 @@ function replayRuse(
   return { state, history };
 }
 
+export function describeRuseEntry(
+  state: StoredRuseState,
+  entry: RuseEntry,
+): { text: string; done: boolean } {
+  const history = state.history ?? [];
+  const idx = findRecordIndex(history, entry);
+  const prev = idx >= 0 ? history[idx] : undefined;
+  if (prev?.key === entry.key)
+    return { text: `applied (${prev.summary.replace(/\.$/, "")}).`, done: true };
+  if (prev) {
+    if (entry.op.kind === "match" && prev.op.kind === "match") {
+      const base = state.base ?? stripHistoryMeta(state);
+      const nextEntries = history.map((r, i) =>
+        i === idx ? { id: entry.id, key: entry.key, op: entry.op } : r,
+      );
+      const projected = replayRuse(base, nextEntries).state;
+      const prevPts = rusePoints(state);
+      const nextPts = rusePoints(projected);
+      return {
+        text: `replaces ${formatRuseMatchOutcome(prev.op.outcome)} with ${formatRuseMatchOutcome(entry.op.outcome)} (${prevPts} → ${nextPts} Ruse Points).`,
+        done: false,
+      };
+    }
+    return { text: "the result changed; Apply replaces the old one.", done: false };
+  }
+  return { text: planRuse(state, entry.op).summary, done: false };
+}
+
 export async function applyRuseEntry(
   store: RuseStore,
   entry: RuseEntry,
@@ -182,7 +264,7 @@ export async function applyRuseEntry(
 ): Promise<boolean> {
   const current = store.read();
   const existing = current.history ?? [];
-  const idx = existing.findIndex((r) => r.id === entry.id);
+  const idx = findRecordIndex(existing, entry);
   if (idx >= 0 && existing[idx]!.key === entry.key) return false;
   const base = current.base ?? stripHistoryMeta(current);
   const nextEntries =
@@ -195,15 +277,40 @@ export async function applyRuseEntry(
     const prevPoints = rusePoints(current);
     const nextPoints = rusePoints(replayed.state);
     if (prevPoints !== nextPoints) {
-      await ui.postRuse(
-        `Reroll replaced an applied result: Ruse Points: ${prevPoints} → ${nextPoints}.`,
-      );
+      const label =
+        entry.op.kind === "match" ? "Match outcome replaced" : "Reroll replaced an applied result";
+      await ui.postRuse(`${label}: Ruse Points: ${prevPoints} → ${nextPoints}.`);
     }
   }
   return true;
 }
 
-/** Runs the Combat Ruse roll workflow for a player's character or a GM's party characters. */
+/** Formats the GM-only Combat Ruse status and Chapter 3 payoff summary (Book 4 pp. 24–25, 58–59). */
+export function formatRuseSummary(state: RuseState): string {
+  const points = rusePoints(state);
+  const tier = ruseTier(points);
+  const matchText = state.matchOutcome
+    ? formatRuseMatchOutcome(state.matchOutcome)
+    : "Not recorded";
+  const condText =
+    tier.conditionValue > 0
+      ? `clumsy ${tier.conditionValue} and enfeebled ${tier.conditionValue}`
+      : "none (0 — no starting clumsy/enfeebled)";
+  const xpText =
+    tier.bonusXp > 0
+      ? `${tier.bonusXp} XP earned (${RUSE_BONUS_XP_THRESHOLD}+ Ruse Points)`
+      : `none (requires ${RUSE_BONUS_XP_THRESHOLD}+ Ruse Points)`;
+  return [
+    "Combat Ruse Summary (Book 4 pp. 24–25, 58–59)",
+    `Ruse Points: ${points} (Tier ${tier.tier}: ${tier.label})`,
+    `Match Outcome: ${matchText}`,
+    `Chapter 3 Worknesh starting conditions: ${condText}`,
+    `Betting payout (if won): ${formatGp(tier.bettingPayoutGp)}`,
+    `Bonus XP: ${xpText}`,
+  ].join("\n");
+}
+
+/** Runs the Combat Ruse workflow for a player's character or a GM's party & exhibition controls. */
 export async function startRuse(
   actors: readonly RuseActor[],
   store: RuseStore,
@@ -211,17 +318,39 @@ export async function startRuse(
   options?: { isGM?: boolean },
 ): Promise<void> {
   const isGM = options?.isGM === true;
-  if (actors.length === 0) {
+  if (!isGM && actors.length === 0) {
     return ui.warn("Select a token or assign a character to roll Combat Ruse.");
   }
+  const state = isGM ? store.read() : undefined;
   const picked = await ui.pickRuse({
     actors,
     isGM,
-    ...(isGM ? { state: store.read() } : {}),
+    ...(state !== undefined ? { state } : {}),
   });
   if (!picked) return;
-  if (picked.mode !== "check") {
+  if (!isGM && picked.mode !== "check") {
     return ui.warn("Only the GM can perform Combat Ruse management actions.");
+  }
+  if (picked.mode === "summary") {
+    await ui.postRuse(formatRuseSummary(store.read()));
+    return;
+  }
+  if (picked.mode === "match") {
+    const op: RuseOperation = { kind: "match", outcome: picked.outcome };
+    const delta = ruseMatchDelta(picked.outcome);
+    const sign = delta > 0 ? `+${delta}` : `${delta}`;
+    const unit = Math.abs(delta) === 1 ? "Ruse Point" : "Ruse Points";
+    await ui.postRuse(
+      `Record Match Outcome: ${formatRuseMatchOutcome(picked.outcome)} (${sign} ${unit}).`,
+      { id: RUSE_MATCH_OUTCOME_ID, op },
+    );
+    return;
+  }
+  if (picked.mode === "adjust") {
+    const op: RuseOperation = { kind: "adjust", change: picked.change };
+    const planned = planRuse(store.read(), op);
+    await ui.postRuse(`GM Adjustment: ${planned.summary}`, { id: ui.newId(), op });
+    return;
   }
   const actor = picked.actor ?? actors[0];
   if (!actor) return ui.warn("Select a character to roll Combat Ruse.");
