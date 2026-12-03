@@ -12,6 +12,7 @@ import {
   isRuseMatchOutcome,
   isRuseSkill,
   planRuse,
+  planRuseDecay,
   ruseConditionValue,
   ruseMatchDelta,
   rusePoints,
@@ -19,6 +20,7 @@ import {
   type DegreeOfSuccess,
   type RuseAdjustChange,
   type RuseConditionValue,
+  type RuseDecayKind,
   type RuseMatchOutcome,
   type RuseOperation,
   type RuseState,
@@ -72,6 +74,31 @@ export interface RuseMessageLike {
   update(data: Record<string, unknown>): Promise<unknown>;
 }
 
+export interface CombatantLike {
+  id?: string;
+  actor?: unknown;
+}
+
+export interface CombatHistoryLike {
+  round?: number | null;
+  turn?: number | null;
+  combatantId?: string | null;
+}
+
+export interface CombatLike {
+  id: string;
+  round?: number | null;
+  turn?: number | null;
+  previous?: CombatHistoryLike | null;
+  turns?: readonly CombatantLike[];
+  combatants?: Iterable<CombatantLike> & { get?(id: string): CombatantLike | undefined };
+}
+
+export interface CombatUpdateChanges {
+  round?: number | null;
+  turn?: number | null;
+}
+
 export interface AppliedRuseRecord {
   id: string;
   key: string;
@@ -79,9 +106,19 @@ export interface AppliedRuseRecord {
   summary: string;
 }
 
+export interface AppliedRuseDecayRecord {
+  turnKey: string;
+  kind: RuseDecayKind;
+  previousValue: number;
+  nextValue: RuseConditionValue;
+  targetName: string;
+  summary: string;
+}
+
 export interface StoredRuseState extends RuseState {
   base?: RuseState;
   history?: AppliedRuseRecord[];
+  decays?: Record<string, AppliedRuseDecayRecord>;
 }
 
 export interface RuseStore {
@@ -107,7 +144,23 @@ export interface RuseEffectEntry extends RuseEffectFlag {
   applied: boolean;
 }
 
-export type RuseMessageFlag = RuseFlag | RuseEffectFlag;
+export interface RuseDecayFlag {
+  kind: "decay";
+  turnKey: string;
+  combatId: string;
+  round: number;
+  turn: number;
+  value: number;
+  targetName: string;
+  targetId?: string;
+  targetUuid?: string;
+}
+
+export interface RuseDecayEntry extends RuseDecayFlag {
+  applied: boolean;
+}
+
+export type RuseMessageFlag = RuseFlag | RuseEffectFlag | RuseDecayFlag;
 
 export interface RuseEntry {
   id: string;
@@ -407,6 +460,175 @@ export function describeRuseEffectEntry(
   };
 }
 
+export function isRuseDecayFlag(value: unknown): value is RuseDecayFlag {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Partial<RuseDecayFlag>;
+  return (
+    candidate.kind === "decay" &&
+    typeof candidate.turnKey === "string" &&
+    typeof candidate.combatId === "string" &&
+    typeof candidate.round === "number" &&
+    Number.isInteger(candidate.round) &&
+    candidate.round >= 1 &&
+    typeof candidate.turn === "number" &&
+    Number.isInteger(candidate.turn) &&
+    candidate.turn >= 0 &&
+    typeof candidate.value === "number" &&
+    Number.isInteger(candidate.value) &&
+    candidate.value > 0 &&
+    typeof candidate.targetName === "string"
+  );
+}
+
+export function ruseDecayEntryFromMessage(message: RuseMessageLike): RuseDecayEntry | null {
+  const mod = message.flags[MODULE_ID];
+  const flag = mod?.ruseDecay;
+  if (!isRuseDecayFlag(flag)) return null;
+  return {
+    ...flag,
+    applied: typeof mod?.appliedAt === "number",
+  };
+}
+
+export function describeRuseDecayEntry(
+  state: StoredRuseState,
+  actor: Pick<RuseEffectTarget, "name" | "items">,
+  entry: RuseDecayEntry,
+): { text: string; done: boolean } {
+  const recorded = state.decays?.[entry.turnKey];
+  if (recorded) {
+    return { text: `applied (${recorded.summary.replace(/\.$/, "")}).`, done: true };
+  }
+  const currentValue = getRuseEffectValue(actor);
+  if (currentValue <= 0) {
+    return { text: `${actor.name} has no active Worknesh Combat Ruse effect.`, done: true };
+  }
+  return {
+    text: `${actor.name}'s turn ended (Round ${entry.round}, Turn ${entry.turn + 1}): Worknesh Combat Ruse is at ${currentValue} (clumsy ${currentValue}, enfeebled ${currentValue}).`,
+    done: false,
+  };
+}
+
+/**
+ * Idempotently decrements `effect-worknesh-combat-ruse` for a combat turn key (-1 normal or -2
+ * critical hit), deleting the embedded effect item at <= 0 without touching unrelated conditions.
+ */
+export async function applyRuseDecayEntry(
+  store: RuseStore,
+  actor: RuseEffectTarget,
+  entry: RuseDecayEntry,
+  kind: RuseDecayKind,
+): Promise<boolean> {
+  const current = store.read();
+  if (current.decays?.[entry.turnKey]) return false;
+  const currentValue = getRuseEffectValue(actor);
+  if (currentValue <= 0) return false;
+  const outcome = planRuseDecay(currentValue, kind);
+  await applyWorkneshRuseEffect(actor, outcome.nextValue);
+  const record: AppliedRuseDecayRecord = {
+    turnKey: entry.turnKey,
+    kind,
+    previousValue: outcome.previousValue,
+    nextValue: outcome.nextValue,
+    targetName: actor.name,
+    summary: outcome.summary,
+  };
+  await store.write({
+    ...current,
+    decays: { ...(current.decays ?? {}), [entry.turnKey]: record },
+  });
+  return true;
+}
+
+function findEndedCombatant(
+  combat: CombatLike,
+  prevTurn: number,
+  combatantId: string | null | undefined,
+): CombatantLike | undefined {
+  if (combatantId) {
+    const fromGet = combat.combatants?.get?.(combatantId);
+    if (fromGet) return fromGet;
+    if (combat.combatants) {
+      for (const c of combat.combatants) {
+        if (c.id === combatantId) return c;
+      }
+    }
+    const fromTurns = combat.turns?.find((c) => c.id === combatantId);
+    if (fromTurns) return fromTurns;
+  }
+  return combat.turns?.[prevTurn];
+}
+
+/**
+ * Handles Foundry's `updateCombat` hook on the active GM client only: detects forward turn
+ * advancement (round increased, or same round and turn increased) and whispers a GM decay
+ * Apply Card keyed by `<combatId>:<round>:<turn>` when the ended combatant carries
+ * `effect-worknesh-combat-ruse` with badge value > 0.
+ */
+export async function handleRuseCombatUpdate(
+  combat: CombatLike,
+  changed: CombatUpdateChanges | undefined,
+  store: RuseStore,
+  ui: Pick<RuseUi, "postRuse">,
+  options: { isActiveGM: boolean },
+): Promise<boolean> {
+  if (!options.isActiveGM) return false;
+  if (changed && changed.round === undefined && changed.turn === undefined) return false;
+  if (!combat.id) return false;
+
+  const prevRound = combat.previous?.round;
+  const prevTurn = combat.previous?.turn;
+  const nextRound = combat.round;
+  const nextTurn = combat.turn;
+
+  if (
+    typeof prevRound !== "number" ||
+    !Number.isInteger(prevRound) ||
+    prevRound < 1 ||
+    typeof prevTurn !== "number" ||
+    !Number.isInteger(prevTurn) ||
+    prevTurn < 0 ||
+    typeof nextRound !== "number" ||
+    !Number.isInteger(nextRound) ||
+    nextRound < 1
+  ) {
+    return false;
+  }
+
+  const movedForward =
+    nextRound > prevRound ||
+    (nextRound === prevRound &&
+      typeof nextTurn === "number" &&
+      Number.isInteger(nextTurn) &&
+      nextTurn > prevTurn);
+  if (!movedForward) return false;
+
+  const endedCombatant = findEndedCombatant(combat, prevTurn, combat.previous?.combatantId);
+  const actor = endedCombatant?.actor;
+  if (!isRuseEffectTarget(actor)) return false;
+
+  const value = getRuseEffectValue(actor);
+  if (value <= 0) return false;
+
+  const turnKey = `${combat.id}:${prevRound}:${prevTurn}`;
+  if (store.read().decays?.[turnKey]) return false;
+
+  const flag: RuseDecayFlag = {
+    kind: "decay",
+    turnKey,
+    combatId: combat.id,
+    round: prevRound,
+    turn: prevTurn,
+    value,
+    targetName: actor.name,
+    ...(actor.id ? { targetId: actor.id } : {}),
+    ...(actor.uuid ? { targetUuid: actor.uuid } : {}),
+  };
+  const text = `Turn ended for ${actor.name} (Round ${prevRound}, Turn ${prevTurn + 1}): Worknesh Combat Ruse is at ${value} (clumsy ${value}, enfeebled ${value}).`;
+  await ui.postRuse(text, flag, actor);
+  return true;
+}
+
 function findRecordIndex(history: readonly AppliedRuseRecord[], entry: RuseEntry): number {
   if (entry.op.kind === "match") {
     let lastResetIdx = -1;
@@ -490,7 +712,12 @@ export async function applyRuseEntry(
       ? existing.map((r, i) => (i === idx ? { id: entry.id, key: entry.key, op: entry.op } : r))
       : [...existing, { id: entry.id, key: entry.key, op: entry.op }];
   const replayed = replayRuse(base, nextEntries);
-  await store.write({ ...replayed.state, base, history: replayed.history });
+  await store.write({
+    ...replayed.state,
+    base,
+    history: replayed.history,
+    ...(current.decays ? { decays: current.decays } : {}),
+  });
   if (idx >= 0 && ui) {
     const prevPoints = rusePoints(current);
     const nextPoints = rusePoints(replayed.state);

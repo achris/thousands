@@ -11,16 +11,23 @@ import {
   type RuseState,
 } from "../rules/index.js";
 import {
+  applyRuseDecayEntry,
   applyRuseEntry,
   applyWorkneshRuseEffect,
+  describeRuseDecayEntry,
   describeRuseEffectEntry,
   describeRuseEntry,
+  handleRuseCombatUpdate,
+  isRuseDecayFlag,
   isRuseEffectFlag,
   isRuseEffectTarget,
+  ruseDecayEntryFromMessage,
   ruseEffectEntryFromMessage,
   ruseEntryFromMessage,
   ruseSkillChoices,
   startRuse,
+  type CombatLike,
+  type CombatUpdateChanges,
   type RuseActor,
   type RuseEffectEntry,
   type RuseEffectTarget,
@@ -48,10 +55,12 @@ declare const ChatMessage: {
 declare const game: {
   user: {
     isGM: boolean;
+    isActiveGM?: boolean;
     character?: RuseActor | null;
     targets?: Iterable<{ actor?: unknown }>;
   };
   actors?: Iterable<RuseActor | RuseEffectTarget>;
+  combats?: Iterable<CombatLike>;
   settings: {
     register(scope: string, key: string, config: object): void;
     get(scope: string, key: string): unknown;
@@ -282,7 +291,9 @@ const foundryRuseUi: RuseUi = {
     const flagPayload = data
       ? isRuseEffectFlag(data)
         ? { ruseEffect: data }
-        : { ruse: data }
+        : isRuseDecayFlag(data)
+          ? { ruseDecay: data }
+          : { ruse: data }
       : undefined;
     return ChatMessage.create({
       speaker,
@@ -326,7 +337,7 @@ function collectEffectTargets(explicit?: unknown): RuseEffectTarget[] {
 
 function resolveRuseEffectTarget(
   message: RuseMessageLike,
-  entry: RuseEffectEntry,
+  entry: Pick<RuseEffectEntry, "targetId" | "targetUuid">,
 ): RuseEffectTarget | null {
   if (isRuseEffectTarget(message.actor)) return message.actor;
   const pool: RuseEffectTarget[] = [];
@@ -339,6 +350,10 @@ function resolveRuseEffectTarget(
   for (const token of canvas.tokens?.placeables ?? []) add(token.actor);
   for (const token of canvas.tokens?.controlled ?? []) add(token.actor);
   for (const token of game.user.targets ?? []) add(token.actor);
+  for (const combat of game.combats ?? []) {
+    for (const c of combat.combatants ?? []) add(c.actor);
+    for (const c of combat.turns ?? []) add(c.actor);
+  }
   for (const actor of game.actors ?? []) add(actor);
   if (entry.targetUuid) {
     const byUuid = pool.find((a) => a.uuid === entry.targetUuid);
@@ -415,30 +430,71 @@ export function renderRuseCard(
   }
 
   const effectEntry = ruseEffectEntryFromMessage(message);
-  if (!effectEntry) return;
-  const target = resolveRuseEffectTarget(message, effectEntry);
+  if (effectEntry) {
+    const target = resolveRuseEffectTarget(message, effectEntry);
+    const card = document.createElement("div");
+    card.className = "thousands-study thousands-ruse";
+    if (!target) {
+      card.append(
+        Object.assign(document.createElement("p"), {
+          textContent: `Combat Ruse: target actor (${effectEntry.targetName}) could not be found.`,
+        }),
+      );
+      html.querySelector(".message-content")?.append(card);
+      return;
+    }
+    const { text, done } = describeRuseEffectEntry(target, effectEntry);
+    card.append(
+      Object.assign(document.createElement("p"), { textContent: `Combat Ruse: ${text}` }),
+    );
+    if (!done) {
+      const button = Object.assign(document.createElement("button"), { textContent: "Apply" });
+      button.type = "button";
+      button.addEventListener("click", async () => {
+        button.disabled = true;
+        await applyWorkneshRuseEffect(target, effectEntry.value);
+        await message.update({ [`flags.${MODULE_ID}.appliedAt`]: Date.now() });
+      });
+      card.append(button);
+    }
+    html.querySelector(".message-content")?.append(card);
+    return;
+  }
+
+  const decayEntry = ruseDecayEntryFromMessage(message);
+  if (!decayEntry) return;
+  const target = resolveRuseEffectTarget(message, decayEntry);
   const card = document.createElement("div");
   card.className = "thousands-study thousands-ruse";
   if (!target) {
     card.append(
       Object.assign(document.createElement("p"), {
-        textContent: `Combat Ruse: target actor (${effectEntry.targetName}) could not be found.`,
+        textContent: `Combat Ruse: target actor (${decayEntry.targetName}) could not be found.`,
       }),
     );
     html.querySelector(".message-content")?.append(card);
     return;
   }
-  const { text, done } = describeRuseEffectEntry(target, effectEntry);
+  const { text, done } = describeRuseDecayEntry(store.read(), target, decayEntry);
   card.append(Object.assign(document.createElement("p"), { textContent: `Combat Ruse: ${text}` }));
   if (!done) {
-    const button = Object.assign(document.createElement("button"), { textContent: "Apply" });
-    button.type = "button";
-    button.addEventListener("click", async () => {
-      button.disabled = true;
-      await applyWorkneshRuseEffect(target, effectEntry.value);
-      await message.update({ [`flags.${MODULE_ID}.appliedAt`]: Date.now() });
+    const normalButton = Object.assign(document.createElement("button"), {
+      textContent: "Decay -1",
     });
-    card.append(button);
+    normalButton.type = "button";
+    const critButton = Object.assign(document.createElement("button"), {
+      textContent: "Decay -2 (Crit Hit)",
+    });
+    critButton.type = "button";
+    const runDecay = async (kind: "normal" | "crit") => {
+      normalButton.disabled = true;
+      critButton.disabled = true;
+      await applyRuseDecayEntry(store, target, decayEntry, kind);
+      await message.update({ [`flags.${MODULE_ID}.appliedAt`]: Date.now() });
+    };
+    normalButton.addEventListener("click", () => runDecay("normal"));
+    critButton.addEventListener("click", () => runDecay("crit"));
+    card.append(normalButton, critButton);
   }
   html.querySelector(".message-content")?.append(card);
 }
@@ -474,4 +530,9 @@ export function registerRuse(): void {
   Hooks.on("renderChatMessageHTML", (message: RuseMessageLike, html: HTMLElement) =>
     renderRuseCard(message, html, game.user.isGM),
   );
+  Hooks.on("updateCombat", (combat: CombatLike, changed?: CombatUpdateChanges) => {
+    void handleRuseCombatUpdate(combat, changed, worldRuseStore, foundryRuseUi, {
+      isActiveGM: game.user.isActiveGM === true,
+    });
+  });
 }

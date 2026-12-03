@@ -17,20 +17,26 @@ import {
 } from "../src/ruse/foundry.js";
 import {
   RUSE_MATCH_OUTCOME_ID,
+  applyRuseDecayEntry,
   applyRuseEntry,
   applyWorkneshRuseEffect,
+  describeRuseDecayEntry,
   describeRuseEffectEntry,
   describeRuseEntry,
   findRuseEffectItems,
   formatRuseSummary,
   getRuseEffectValue,
+  handleRuseCombatUpdate,
   parseRuseOption,
+  ruseDecayEntryFromMessage,
   ruseEffectEntryFromMessage,
   ruseEntryFromMessage,
   ruseOption,
   ruseSkillChoices,
   startRuse,
+  type CombatLike,
   type RuseActor,
+  type RuseDecayFlag,
   type RuseEffectFlag,
   type RuseEffectItem,
   type RuseEffectTarget,
@@ -701,16 +707,253 @@ describe("Combat Ruse tracker workflow", () => {
     await applyWorkneshRuseEffect(worknesh, 0);
     expect(describeRuseEffectEntry(worknesh, removeEntry).done).toBe(true);
   });
+
+  it("detects active-GM forward turn ends, posts keyed decay Apply Cards, and applies Decay -1 / Decay -2 (Crit Hit) idempotently with auto-deletion at <= 0", async () => {
+    const spellClumsy: RuseEffectItem = {
+      id: "spell-clumsy",
+      type: "condition",
+      system: { slug: "clumsy", badge: { type: "counter", value: 1 } },
+    };
+    const spellEnfeebled: RuseEffectItem = {
+      id: "spell-enfeebled",
+      type: "condition",
+      system: { slug: "enfeebled", badge: { type: "counter", value: 2 } },
+    };
+    const worknesh = makeEffectTarget("w1", "Worknesh", [spellClumsy, spellEnfeebled]);
+    const bystander = makeEffectTarget("b1", "Arena Guard");
+    await applyWorkneshRuseEffect(worknesh, 4);
+
+    const store = makeStore({ points: 16 });
+    const posted: { text: string; data?: RuseMessageFlag; actor?: RuseActor | RuseEffectTarget }[] =
+      [];
+    const ui: Pick<RuseUi, "postRuse"> = {
+      postRuse: vi.fn(async (text, data, actor) => {
+        posted.push({ text, data, actor });
+      }),
+    };
+
+    const makeCombat = (overrides: Partial<CombatLike>): CombatLike => ({
+      id: "combat-ch3",
+      round: 1,
+      turn: 1,
+      previous: { round: 1, turn: 0, combatantId: "c-worknesh" },
+      turns: [
+        { id: "c-worknesh", actor: worknesh },
+        { id: "c-guard", actor: bystander },
+      ],
+      combatants: Object.assign(
+        [
+          { id: "c-worknesh", actor: worknesh },
+          { id: "c-guard", actor: bystander },
+        ],
+        {
+          get: (id: string) =>
+            id === "c-worknesh"
+              ? { id: "c-worknesh", actor: worknesh }
+              : id === "c-guard"
+                ? { id: "c-guard", actor: bystander }
+                : undefined,
+        },
+      ),
+      ...overrides,
+    });
+
+    // Non-active-GM clients are ignored.
+    expect(
+      await handleRuseCombatUpdate(makeCombat({}), { turn: 1 }, store, ui, { isActiveGM: false }),
+    ).toBe(false);
+    expect(posted).toHaveLength(0);
+
+    // Pre-combat start (round 0 -> 1), backward turn, backward round, unchanged turn, non-turn update, and unaffected combatant are all ignored.
+    expect(
+      await handleRuseCombatUpdate(
+        makeCombat({ round: 1, turn: 0, previous: { round: 0, turn: null, combatantId: null } }),
+        { round: 1, turn: 0 },
+        store,
+        ui,
+        { isActiveGM: true },
+      ),
+    ).toBe(false);
+    expect(
+      await handleRuseCombatUpdate(
+        makeCombat({
+          round: 1,
+          turn: 0,
+          previous: { round: 1, turn: 1, combatantId: "c-worknesh" },
+        }),
+        { turn: 0 },
+        store,
+        ui,
+        { isActiveGM: true },
+      ),
+    ).toBe(false);
+    expect(
+      await handleRuseCombatUpdate(
+        makeCombat({
+          round: 1,
+          turn: 1,
+          previous: { round: 2, turn: 0, combatantId: "c-worknesh" },
+        }),
+        { round: 1, turn: 1 },
+        store,
+        ui,
+        { isActiveGM: true },
+      ),
+    ).toBe(false);
+    expect(
+      await handleRuseCombatUpdate(
+        makeCombat({
+          round: 1,
+          turn: 0,
+          previous: { round: 1, turn: 0, combatantId: "c-worknesh" },
+        }),
+        { turn: 0 },
+        store,
+        ui,
+        { isActiveGM: true },
+      ),
+    ).toBe(false);
+    expect(await handleRuseCombatUpdate(makeCombat({}), {}, store, ui, { isActiveGM: true })).toBe(
+      false,
+    );
+    expect(
+      await handleRuseCombatUpdate(
+        makeCombat({ round: 2, turn: 0, previous: { round: 1, turn: 1, combatantId: "c-guard" } }),
+        { round: 2, turn: 0 },
+        store,
+        ui,
+        { isActiveGM: true },
+      ),
+    ).toBe(false);
+    expect(posted).toHaveLength(0);
+
+    // Forward turn in same round (1:0 -> 1:1) posts a keyed decay card for Worknesh (value 4).
+    expect(
+      await handleRuseCombatUpdate(makeCombat({}), { turn: 1 }, store, ui, { isActiveGM: true }),
+    ).toBe(true);
+    expect(posted).toHaveLength(1);
+    expect(posted[0]?.actor).toBe(worknesh);
+    expect(posted[0]?.data).toEqual({
+      kind: "decay",
+      turnKey: "combat-ch3:1:0",
+      combatId: "combat-ch3",
+      round: 1,
+      turn: 0,
+      value: 4,
+      targetName: "Worknesh",
+      targetId: "w1",
+      targetUuid: "Actor.w1",
+    } satisfies RuseDecayFlag);
+
+    const turn1Entry = ruseDecayEntryFromMessage({
+      actor: worknesh,
+      flags: { thousands: { ruseDecay: posted[0]!.data } },
+      update: vi.fn(async () => undefined),
+    })!;
+    expect(turn1Entry.turnKey).toBe("combat-ch3:1:0");
+    expect(describeRuseDecayEntry(store.read(), worknesh, turn1Entry).done).toBe(false);
+
+    // Decay -1 decrements badge 4 -> 3; repeat clicks (normal or crit) for same turnKey are no-ops.
+    expect(await applyRuseDecayEntry(store, worknesh, turn1Entry, "normal")).toBe(true);
+    expect(getRuseEffectValue(worknesh)).toBe(3);
+    expect(describeRuseDecayEntry(store.read(), worknesh, turn1Entry).done).toBe(true);
+    expect(await applyRuseDecayEntry(store, worknesh, turn1Entry, "normal")).toBe(false);
+    expect(await applyRuseDecayEntry(store, worknesh, turn1Entry, "crit")).toBe(false);
+    expect(getRuseEffectValue(worknesh)).toBe(3);
+
+    // Re-triggering the same turnKey after it was already applied is ignored.
+    expect(
+      await handleRuseCombatUpdate(makeCombat({}), { turn: 1 }, store, ui, { isActiveGM: true }),
+    ).toBe(false);
+    expect(posted).toHaveLength(1);
+
+    // Round advancement (round 2 turn 1 -> round 3 turn 0) when Worknesh was last in round posts a fresh card.
+    const roundAdvanceCombat = makeCombat({
+      round: 3,
+      turn: 0,
+      previous: { round: 2, turn: 1, combatantId: "c-worknesh" },
+      turns: [
+        { id: "c-guard", actor: bystander },
+        { id: "c-worknesh", actor: worknesh },
+      ],
+    });
+    expect(
+      await handleRuseCombatUpdate(roundAdvanceCombat, { round: 3, turn: 0 }, store, ui, {
+        isActiveGM: true,
+      }),
+    ).toBe(true);
+    expect(posted).toHaveLength(2);
+    expect(posted[1]?.data).toMatchObject({
+      kind: "decay",
+      turnKey: "combat-ch3:2:1",
+      value: 3,
+    });
+
+    const turn2Entry = ruseDecayEntryFromMessage({
+      actor: worknesh,
+      flags: { thousands: { ruseDecay: posted[1]!.data } },
+      update: vi.fn(async () => undefined),
+    })!;
+    // Decay -2 (Crit Hit) decrements badge 3 -> 1.
+    expect(await applyRuseDecayEntry(store, worknesh, turn2Entry, "crit")).toBe(true);
+    expect(getRuseEffectValue(worknesh)).toBe(1);
+
+    // Next turn at value 1: Decay -2 (Crit Hit) drops <= 0 and deletes ONLY effect-worknesh-combat-ruse.
+    expect(
+      await handleRuseCombatUpdate(
+        makeCombat({
+          round: 3,
+          turn: 1,
+          previous: { round: 3, turn: 0, combatantId: "c-worknesh" },
+        }),
+        { turn: 1 },
+        store,
+        ui,
+        { isActiveGM: true },
+      ),
+    ).toBe(true);
+    const turn3Entry = ruseDecayEntryFromMessage({
+      actor: worknesh,
+      flags: { thousands: { ruseDecay: posted[2]!.data } },
+      update: vi.fn(async () => undefined),
+    })!;
+    expect(await applyRuseDecayEntry(store, worknesh, turn3Entry, "crit")).toBe(true);
+    expect(getRuseEffectValue(worknesh)).toBe(0);
+    expect(findRuseEffectItems(worknesh)).toEqual([]);
+    // Unrelated clumsy/enfeebled conditions remain completely untouched.
+    expect(worknesh.itemList.map((i) => ({ id: i.id, value: i.system.badge?.value }))).toEqual([
+      { id: "spell-clumsy", value: 1 },
+      { id: "spell-enfeebled", value: 2 },
+    ]);
+
+    // Now that the effect is deleted, a later forward turn does not post another decay card.
+    expect(
+      await handleRuseCombatUpdate(
+        makeCombat({
+          round: 4,
+          turn: 1,
+          previous: { round: 4, turn: 0, combatantId: "c-worknesh" },
+        }),
+        { turn: 1 },
+        store,
+        ui,
+        { isActiveGM: true },
+      ),
+    ).toBe(false);
+    expect(posted).toHaveLength(3);
+  });
 });
 
 describe("Combat Ruse Foundry adapter", () => {
   function stubFoundryEnv(opts: {
     isGM: boolean;
+    isActiveGM?: boolean;
     character?: RuseActor | null;
     controlled?: { actor?: RuseActor | RuseEffectTarget | null }[];
     targets?: { actor?: RuseActor | RuseEffectTarget | null }[];
     placeables?: { actor?: RuseActor | RuseEffectTarget | null }[];
     actors?: (RuseActor | RuseEffectTarget)[];
+    combats?: CombatLike[];
     initialState?: StoredRuseState;
     randomID?: () => string;
     dialogResult?: unknown;
@@ -743,10 +986,12 @@ describe("Combat Ruse Foundry adapter", () => {
     vi.stubGlobal("game", {
       user: {
         isGM: opts.isGM,
+        isActiveGM: opts.isActiveGM ?? opts.isGM,
         character: opts.character ?? null,
         targets: new Set(opts.targets ?? []),
       },
       actors: opts.actors ?? [],
+      combats: opts.combats ?? [],
       settings: {
         register,
         get: (_s: string, k: string) => (k === RUSE_STATE_KEY ? worldState : undefined),
@@ -1530,5 +1775,212 @@ describe("Combat Ruse Foundry adapter", () => {
     expect(cardTexts.at(-1)).toContain("Vanished Boss");
     expect(cardTexts.at(-1)).toContain("could not be found");
     expect(buttonCount).toBe(buttonsBefore);
+  });
+
+  it("wires active-GM-only updateCombat turn-end decay Apply Cards with escaped HTML, Decay -1 / Decay -2 (Crit Hit) buttons, idempotency, and deletion at <= 0", async () => {
+    const spellClumsy: RuseEffectItem = {
+      id: "spell-clumsy",
+      type: "condition",
+      system: { slug: "clumsy", badge: { type: "counter", value: 1 } },
+    };
+    const spellEnfeebled: RuseEffectItem = {
+      id: "spell-enfeebled",
+      type: "condition",
+      system: { slug: "enfeebled", badge: { type: "counter", value: 2 } },
+    };
+    const worknesh = makeEffectTarget("w1", 'Worknesh <Boss> & "Champion"', [
+      spellClumsy,
+      spellEnfeebled,
+    ]);
+    await applyWorkneshRuseEffect(worknesh, 3);
+
+    const forwardCombat: CombatLike = {
+      id: "combat-1",
+      round: 1,
+      turn: 1,
+      previous: { round: 1, turn: 0, combatantId: "c-w" },
+      turns: [{ id: "c-w", actor: worknesh }],
+    };
+
+    // 1. Secondary GM (isGM: true, isActiveGM: false) ignores updateCombat.
+    const secondaryEnv = stubFoundryEnv({
+      isGM: true,
+      isActiveGM: false,
+      actors: [worknesh],
+      combats: [forwardCombat],
+    });
+    registerRuse();
+    expect(secondaryEnv.hooks.updateCombat).toBeTypeOf("function");
+    secondaryEnv.hooks.updateCombat?.(forwardCombat, { turn: 1 });
+    await Promise.resolve();
+    expect(secondaryEnv.created).toHaveLength(0);
+
+    // 2. Active GM ignores backward turn and posts escaped GM whisper on forward turn.
+    const activeEnv = stubFoundryEnv({
+      isGM: true,
+      isActiveGM: true,
+      actors: [worknesh],
+      combats: [forwardCombat],
+    });
+    registerRuse();
+    activeEnv.hooks.updateCombat?.(
+      {
+        ...forwardCombat,
+        round: 1,
+        turn: 0,
+        previous: { round: 1, turn: 1, combatantId: "c-w" },
+      },
+      { turn: 0 },
+    );
+    await Promise.resolve();
+    expect(activeEnv.created).toHaveLength(0);
+
+    activeEnv.hooks.updateCombat?.(forwardCombat, { turn: 1 });
+    await vi.waitFor(() => expect(activeEnv.created).toHaveLength(1));
+
+    const firstPosted = activeEnv.created[0]!;
+    expect(firstPosted.whisper).toEqual(["gm1"]);
+    expect(firstPosted.content).not.toContain("<Boss>");
+    expect(firstPosted.content).toContain("Worknesh &lt;Boss&gt; &amp; &quot;Champion&quot;");
+    expect(firstPosted.flags?.thousands?.ruseDecay).toMatchObject({
+      kind: "decay",
+      turnKey: "combat-1:1:0",
+      combatId: "combat-1",
+      round: 1,
+      turn: 0,
+      value: 3,
+    });
+
+    type FakeBtn = {
+      tag: string;
+      textContent: string;
+      disabled: boolean;
+      click?: () => Promise<void>;
+    };
+    const renderedButtons: FakeBtn[] = [];
+    const cardTexts: string[] = [];
+    vi.stubGlobal("document", {
+      createElement: (tag: string) => {
+        const el: FakeBtn & {
+          className: string;
+          type: string;
+          append: (...children: FakeBtn[]) => void;
+          addEventListener: (e: string, fn: () => Promise<void>) => void;
+        } = {
+          tag,
+          className: "",
+          textContent: "",
+          type: "",
+          disabled: false,
+          append(...children: FakeBtn[]) {
+            if (tag === "div") {
+              for (const c of children) {
+                if (c.tag === "p") cardTexts.push(c.textContent);
+                if (c.tag === "button") renderedButtons.push(c);
+              }
+            }
+          },
+          addEventListener(e: string, fn: () => Promise<void>) {
+            if (e === "click") el.click = fn;
+          },
+        };
+        return el;
+      },
+    });
+    const html = { querySelector: () => ({ append: vi.fn() }) } as unknown as HTMLElement;
+
+    const decayMsg1: RuseMessageLike = {
+      actor: null, // Forces actor resolution via combat/world actors.
+      flags: structuredClone(firstPosted.flags ?? {}),
+      update: vi.fn(async (patch: Record<string, unknown>) => {
+        if (typeof patch["flags.thousands.appliedAt"] === "number") {
+          decayMsg1.flags.thousands = {
+            ...decayMsg1.flags.thousands,
+            appliedAt: patch["flags.thousands.appliedAt"],
+          };
+        }
+      }),
+    };
+
+    // Non-GM player sees nothing on decay Apply Cards.
+    renderRuseCard(decayMsg1, html, false);
+    expect(cardTexts).toEqual([]);
+    expect(renderedButtons).toEqual([]);
+
+    // GM sees Decay -1 and Decay -2 (Crit Hit) buttons.
+    renderRuseCard(decayMsg1, html, true);
+    expect(renderedButtons.map((b) => b.textContent)).toEqual(["Decay -1", "Decay -2 (Crit Hit)"]);
+
+    // Clicking Decay -1 disables both buttons, decrements 3 -> 2, and updates message.
+    const [btnNormal, btnCrit] = renderedButtons;
+    await btnNormal!.click?.();
+    expect(btnNormal!.disabled).toBe(true);
+    expect(btnCrit!.disabled).toBe(true);
+    expect(getRuseEffectValue(worknesh)).toBe(2);
+    expect(decayMsg1.update).toHaveBeenCalledOnce();
+
+    // Re-clicking either button for the same turn key is a no-op.
+    await btnNormal!.click?.();
+    await btnCrit!.click?.();
+    expect(getRuseEffectValue(worknesh)).toBe(2);
+
+    // Re-rendering after Apply shows applied summary and no buttons.
+    const btnCountAfterFirst = renderedButtons.length;
+    renderRuseCard(decayMsg1, html, true);
+    expect(cardTexts.at(-1)).toContain("applied");
+    expect(renderedButtons.length).toBe(btnCountAfterFirst);
+
+    // Next turn (2:0 -> 2:1): clicking Decay -2 (Crit Hit) drops 2 -> 0 and deletes effect without touching unrelated conditions.
+    const turn2Combat: CombatLike = {
+      id: "combat-1",
+      round: 2,
+      turn: 1,
+      previous: { round: 2, turn: 0, combatantId: "c-w" },
+      turns: [{ id: "c-w", actor: worknesh }],
+    };
+    activeEnv.hooks.updateCombat?.(turn2Combat, { turn: 1 });
+    await vi.waitFor(() => expect(activeEnv.created).toHaveLength(2));
+
+    const decayMsg2: RuseMessageLike = {
+      actor: worknesh,
+      flags: structuredClone(activeEnv.created[1]!.flags ?? {}),
+      update: vi.fn(async () => undefined),
+    };
+    renderRuseCard(decayMsg2, html, true);
+    const critBtn2 = renderedButtons.at(-1)!;
+    expect(critBtn2.textContent).toBe("Decay -2 (Crit Hit)");
+    await critBtn2.click?.();
+    expect(getRuseEffectValue(worknesh)).toBe(0);
+    expect(findRuseEffectItems(worknesh)).toEqual([]);
+    expect(worknesh.itemList.map((i) => ({ id: i.id, value: i.system.badge?.value }))).toEqual([
+      { id: "spell-clumsy", value: 1 },
+      { id: "spell-enfeebled", value: 2 },
+    ]);
+
+    // Missing target actor on a decay card renders an informative message without buttons.
+    stubFoundryEnv({ isGM: true, isActiveGM: true, actors: [], combats: [] });
+    const missingDecayMsg: RuseMessageLike = {
+      actor: null,
+      flags: {
+        thousands: {
+          ruseDecay: {
+            kind: "decay",
+            turnKey: "combat-9:1:0",
+            combatId: "combat-9",
+            round: 1,
+            turn: 0,
+            value: 2,
+            targetName: "Missing Boss",
+            targetId: "gone-9",
+          },
+        },
+      },
+      update: vi.fn(async () => undefined),
+    };
+    const btnsBeforeMissing = renderedButtons.length;
+    renderRuseCard(missingDecayMsg, html, true);
+    expect(cardTexts.at(-1)).toContain("Missing Boss");
+    expect(cardTexts.at(-1)).toContain("could not be found");
+    expect(renderedButtons.length).toBe(btnsBeforeMissing);
   });
 });

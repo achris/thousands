@@ -311,3 +311,61 @@ export function buildWorkneshRuseEffect(value: number): WorkneshRuseEffectSource
     },
   };
 }
+
+export type RuseDecayKind = "normal" | "crit";
+
+// prettier-ignore
+const RUSE_DECAY_AMOUNT: Record<RuseDecayKind, 1 | 2> = {
+  normal: 1, crit: 2,
+};
+
+export interface RuseDecayOutcome {
+  previousValue: number;
+  amount: 1 | 2;
+  nextValue: RuseConditionValue;
+  shouldDelete: boolean;
+  summary: string;
+}
+
+export function isRuseDecayKind(value: unknown): value is RuseDecayKind {
+  return value === "normal" || value === "crit";
+}
+
+export function ruseDecayAmount(kind: RuseDecayKind): 1 | 2 {
+  return RUSE_DECAY_AMOUNT[kind];
+}
+
+/**
+ * Computes a Chapter 3 Combat Ruse turn-end decay transition (-1 normal, -2 after a critical hit),
+ * marking the embedded effect for deletion when the new counter value reaches 0 or below.
+ */
+export function planRuseDecay(
+  currentValue: number,
+  kind: RuseDecayKind = "normal",
+): RuseDecayOutcome {
+  const previousValue = Number.isFinite(currentValue) ? Math.max(0, Math.trunc(currentValue)) : 0;
+  const amount = ruseDecayAmount(kind);
+  const label = kind === "crit" ? "Decay -2 (Crit Hit)" : "Decay -1";
+  if (previousValue === 0) {
+    return {
+      previousValue: 0,
+      amount,
+      nextValue: 0,
+      shouldDelete: true,
+      summary: `${label}: no active Combat Ruse effect (0).`,
+    };
+  }
+  const rawNext = previousValue - amount;
+  const clamped = Math.max(0, Math.min(RUSE_EFFECT_MAX_VALUE, rawNext)) as RuseConditionValue;
+  const shouldDelete = clamped === 0;
+  const summary = shouldDelete
+    ? `${label}: ${previousValue} → 0 (removed Worknesh Combat Ruse).`
+    : `${label}: ${previousValue} → ${clamped} (clumsy ${clamped}, enfeebled ${clamped}).`;
+  return {
+    previousValue,
+    amount,
+    nextValue: clamped,
+    shouldDelete,
+    summary,
+  };
+}
