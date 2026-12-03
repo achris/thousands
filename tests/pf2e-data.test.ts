@@ -10,7 +10,14 @@ import {
   PF2E_UNLOCK_UUIDS,
   sluggify,
 } from "../src/feats/index.js";
-import { BRANCHES, BRANCH_IDS, INFLUENCE_FIGURES, type Activity } from "../src/rules/index.js";
+import {
+  BRANCHES,
+  BRANCH_IDS,
+  INFLUENCE_FIGURES,
+  RUSE_SKILLS,
+  RUSE_TRAITS,
+  type Activity,
+} from "../src/rules/index.js";
 
 const root = resolve(import.meta.dirname, "..");
 
@@ -160,12 +167,20 @@ describe("real PF2e system data", () => {
         expect(langEn.PF2E.Skill[key], `${fig.id}:${spec.slug}`).toBeTruthy();
       }
     }
+    for (const slug of RUSE_SKILLS) {
+      const key = `${slug.charAt(0).toUpperCase()}${slug.slice(1)}`;
+      expect(langEn.PF2E.Skill[key], `ruse:${slug}`).toBeTruthy();
+    }
     expect(langReEn.PF2E.SpecificRule.Prompt.Skill).toBeTruthy();
     expect(langReEn.PF2E.SpecificRule.Prompt.SkillFeat).toBeTruthy();
     expect(langReEn.PF2E.SpecificRule.Prompt.Tradition).toBeTruthy();
     expect(langEn.PF2E.TraitDowntime).toBe("Downtime");
     expect(langEn.PF2E.TraitFortune).toBe("Fortune");
     expect(langEn.PF2E.TraitArchetype).toBe("Archetype");
+    for (const trait of RUSE_TRAITS) {
+      const key = `Trait${trait.charAt(0).toUpperCase()}${trait.slice(1)}`;
+      expect(langEn.PF2E[key], `ruse trait:${trait}`).toBeTruthy();
+    }
 
     for (const [slug, { uuid, label }] of Object.entries(PF2E_UNLOCK_UUIDS)) {
       const item = unlocksByUuid.get(uuid);
