@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  PF2E_CONDITION_UUIDS,
   RUSE_DEFAULT_DC,
+  RUSE_EFFECT_SLUG,
   RUSE_ONCE_PER_ROUND_NOTE,
   RUSE_SKILLS,
   RUSE_TRAITS,
@@ -16,15 +18,25 @@ import {
 import {
   RUSE_MATCH_OUTCOME_ID,
   applyRuseEntry,
+  applyWorkneshRuseEffect,
+  describeRuseEffectEntry,
   describeRuseEntry,
+  findRuseEffectItems,
   formatRuseSummary,
+  getRuseEffectValue,
   parseRuseOption,
+  ruseEffectEntryFromMessage,
   ruseEntryFromMessage,
   ruseOption,
   ruseSkillChoices,
   startRuse,
   type RuseActor,
+  type RuseEffectFlag,
+  type RuseEffectItem,
+  type RuseEffectTarget,
   type RuseFlag,
+  type RuseMessageFlag,
+  type RuseMessageLike,
   type RusePick,
   type RuseStatistic,
   type RuseStore,
@@ -87,6 +99,73 @@ function checkMessage(id: string, outcome: DegreeOfSuccess, skill = "deception")
       },
     },
     update: vi.fn(async () => undefined),
+  };
+}
+
+function makeEffectTarget(
+  id: string,
+  name: string,
+  initialItems: RuseEffectItem[] = [],
+  opts: { withItemUpdate?: boolean } = {},
+): RuseEffectTarget & {
+  itemList: RuseEffectItem[];
+  createEmbeddedDocuments: ReturnType<typeof vi.fn>;
+  deleteEmbeddedDocuments: ReturnType<typeof vi.fn>;
+} {
+  let seq = 0;
+  const itemList: RuseEffectItem[] = initialItems.map((item) => structuredClone(item));
+  const attachUpdate = (item: RuseEffectItem): RuseEffectItem => {
+    if (opts.withItemUpdate === false) return item;
+    return {
+      ...item,
+      update: vi.fn(async (data: Record<string, unknown>) => {
+        if (typeof data["system.badge.value"] === "number") {
+          item.system.badge = {
+            ...(item.system.badge ?? { type: "counter" }),
+            value: data["system.badge.value"],
+          };
+        }
+      }),
+    };
+  };
+  for (let i = 0; i < itemList.length; i++) itemList[i] = attachUpdate(itemList[i]!);
+
+  const createEmbeddedDocuments = vi.fn(async (_type: "Item", sources: object[]) => {
+    for (const src of sources) {
+      const raw = structuredClone(src) as {
+        type?: string;
+        system: {
+          slug?: string | null;
+          badge?: { type?: string; value?: number | null } | null;
+          rules?: unknown[];
+        };
+      };
+      const created: RuseEffectItem = attachUpdate({
+        id: `item-${++seq}`,
+        type: raw.type,
+        system: raw.system,
+      });
+      itemList.push(created);
+    }
+  });
+  const deleteEmbeddedDocuments = vi.fn(async (_type: "Item", ids: string[]) => {
+    const drop = new Set(ids);
+    for (let i = itemList.length - 1; i >= 0; i--) {
+      if (drop.has(itemList[i]!.id)) itemList.splice(i, 1);
+    }
+  });
+
+  return {
+    id,
+    uuid: `Actor.${id}`,
+    name,
+    type: "npc",
+    itemList,
+    get items() {
+      return itemList;
+    },
+    createEmbeddedDocuments,
+    deleteEmbeddedDocuments,
   };
 }
 
@@ -423,11 +502,12 @@ describe("Combat Ruse tracker workflow", () => {
     // Second arg (Apply Card flag) must be undefined for summary whispers.
     expect((gmPost.mock.calls[0] as unknown[] | undefined)?.[1]).toBeUndefined();
 
-    // Non-GM player is blocked from match, adjust, and summary modes.
+    // Non-GM player is blocked from match, adjust, effect, and summary modes.
     const hero = makeActor("a1", "Nia");
     const forbidden: RusePick[] = [
       { mode: "match", outcome: "lost" },
       { mode: "adjust", change: { mode: "delta", amount: 1 } },
+      { mode: "effect" },
       { mode: "summary" },
     ];
     for (const pick of forbidden) {
@@ -443,14 +523,194 @@ describe("Combat Ruse tracker workflow", () => {
       expect(postRuse).not.toHaveBeenCalled();
     }
   });
+
+  it("creates, idempotently updates/replaces, and deletes effect-worknesh-combat-ruse without touching unrelated clumsy/enfeebled conditions", async () => {
+    // Unrelated conditions from spells/feats already present on Worknesh.
+    const spellClumsy: RuseEffectItem = {
+      id: "cond-clumsy",
+      type: "condition",
+      system: { slug: "clumsy", badge: { type: "counter", value: 1 } },
+    };
+    const spellEnfeebled: RuseEffectItem = {
+      id: "cond-enfeebled",
+      type: "condition",
+      system: { slug: "enfeebled", badge: { type: "counter", value: 2 } },
+    };
+    const worknesh = makeEffectTarget("w1", "Worknesh", [spellClumsy, spellEnfeebled]);
+
+    expect(findRuseEffectItems(worknesh)).toEqual([]);
+    expect(getRuseEffectValue(worknesh)).toBe(0);
+
+    // Value 0 with no active ruse effect is a no-op and leaves unrelated conditions intact.
+    const noopZero = await applyWorkneshRuseEffect(worknesh, 0);
+    expect(noopZero.changed).toBe(false);
+    expect(worknesh.createEmbeddedDocuments).not.toHaveBeenCalled();
+    expect(worknesh.deleteEmbeddedDocuments).not.toHaveBeenCalled();
+    expect(worknesh.itemList.map((i) => i.id)).toEqual(["cond-clumsy", "cond-enfeebled"]);
+
+    // Applying value 2 creates a single effect-worknesh-combat-ruse with counter badge 2 and isolated GrantItem rules.
+    const created = await applyWorkneshRuseEffect(worknesh, 2);
+    expect(created.changed).toBe(true);
+    expect(worknesh.createEmbeddedDocuments).toHaveBeenCalledTimes(1);
+    const createdSource = worknesh.createEmbeddedDocuments.mock.calls[0]?.[1]?.[0] as {
+      type: string;
+      system: {
+        slug: string;
+        badge: { type: string; value: number; min: number; max: number };
+        rules: { key: string; uuid: string; inMemoryOnly: boolean }[];
+      };
+    };
+    expect(createdSource.type).toBe("effect");
+    expect(createdSource.system.slug).toBe(RUSE_EFFECT_SLUG);
+    expect(createdSource.system.badge).toEqual({ type: "counter", value: 2, min: 1, max: 4 });
+    expect(createdSource.system.rules.map((r) => r.uuid)).toEqual([
+      PF2E_CONDITION_UUIDS.clumsy,
+      PF2E_CONDITION_UUIDS.enfeebled,
+    ]);
+    expect(getRuseEffectValue(worknesh)).toBe(2);
+    expect(findRuseEffectItems(worknesh)).toHaveLength(1);
+
+    // Re-applying value 2 is idempotent (no duplicate created, no mutations).
+    const repeat = await applyWorkneshRuseEffect(worknesh, 2);
+    expect(repeat.changed).toBe(false);
+    expect(worknesh.createEmbeddedDocuments).toHaveBeenCalledTimes(1);
+    expect(worknesh.deleteEmbeddedDocuments).not.toHaveBeenCalled();
+    expect(findRuseEffectItems(worknesh)).toHaveLength(1);
+
+    // Applying value 4 updates the existing effect in place without creating duplicates.
+    const upgraded = await applyWorkneshRuseEffect(worknesh, 4);
+    expect(upgraded.changed).toBe(true);
+    expect(getRuseEffectValue(worknesh)).toBe(4);
+    expect(findRuseEffectItems(worknesh)).toHaveLength(1);
+    expect(worknesh.createEmbeddedDocuments).toHaveBeenCalledTimes(1);
+
+    // Applying value 0 deletes only effect-worknesh-combat-ruse and leaves unrelated conditions untouched.
+    const removed = await applyWorkneshRuseEffect(worknesh, 0);
+    expect(removed.changed).toBe(true);
+    expect(getRuseEffectValue(worknesh)).toBe(0);
+    expect(findRuseEffectItems(worknesh)).toEqual([]);
+    expect(worknesh.itemList.map((i) => ({ id: i.id, slug: i.system.slug }))).toEqual([
+      { id: "cond-clumsy", slug: "clumsy" },
+      { id: "cond-enfeebled", slug: "enfeebled" },
+    ]);
+    expect(worknesh.itemList[0]?.system.badge?.value).toBe(1);
+    expect(worknesh.itemList[1]?.system.badge?.value).toBe(2);
+
+    // Fallback replacement (without item.update) and duplicate-collapsing also yield a single clean effect.
+    const dupTarget = makeEffectTarget(
+      "w2",
+      "Worknesh",
+      [
+        spellClumsy,
+        { id: "ruse-a", type: "effect", system: { slug: RUSE_EFFECT_SLUG, badge: { value: 1 } } },
+        { id: "ruse-b", type: "effect", system: { slug: RUSE_EFFECT_SLUG, badge: { value: 2 } } },
+      ],
+      { withItemUpdate: false },
+    );
+    const deduped = await applyWorkneshRuseEffect(dupTarget, 3);
+    expect(deduped.changed).toBe(true);
+    expect(dupTarget.deleteEmbeddedDocuments).toHaveBeenCalledWith("Item", ["ruse-a", "ruse-b"]);
+    expect(findRuseEffectItems(dupTarget)).toHaveLength(1);
+    expect(getRuseEffectValue(dupTarget)).toBe(3);
+    expect(dupTarget.itemList.some((i) => i.id === "cond-clumsy")).toBe(true);
+  });
+
+  it("posts Chapter 3 Ruse Effect GM Apply Cards via startRuse and describes unapplied, matching, update, delete, and applied states", async () => {
+    const worknesh = makeEffectTarget("w1", "Worknesh");
+    const store = makeStore({ points: 10 }); // Tier 2 => condition value 2
+    const posted: { text: string; data?: RuseMessageFlag; actor?: RuseActor | RuseEffectTarget }[] =
+      [];
+    const makeUi = (pick: RusePick | null): RuseUi => ({
+      pickRuse: vi.fn(async () => pick),
+      warn: vi.fn(),
+      postRuse: vi.fn(async (text, data, actor) => {
+        posted.push({ text, data, actor });
+      }),
+      newId: () => "eff-1",
+    });
+
+    // Warns when GM chooses effect mode with no selected or targeted actor.
+    const noTargetUi = makeUi({ mode: "effect" });
+    await startRuse([], store, noTargetUi, { isGM: true, effectTargets: [] });
+    expect(noTargetUi.warn).toHaveBeenCalledOnce();
+    expect(posted).toHaveLength(0);
+
+    // Posts GM Apply Card for targeted/selected actor using current Ruse Points tier (10 => 2).
+    const postUi = makeUi({ mode: "effect", target: worknesh });
+    await startRuse([], store, postUi, { isGM: true, effectTargets: [worknesh] });
+    expect(postUi.warn).not.toHaveBeenCalled();
+    expect(posted).toHaveLength(1);
+    expect(posted[0]?.actor).toBe(worknesh);
+    expect(posted[0]?.data).toEqual({
+      kind: "effect",
+      id: "eff-1",
+      value: 2,
+      targetName: "Worknesh",
+      targetId: "w1",
+      targetUuid: "Actor.w1",
+    } satisfies RuseEffectFlag);
+
+    const msg: RuseMessageLike = {
+      actor: worknesh,
+      flags: { thousands: { ruseEffect: posted[0]!.data } },
+      update: vi.fn(async () => undefined),
+    };
+    const entry = ruseEffectEntryFromMessage(msg)!;
+    expect(entry).toMatchObject({ kind: "effect", id: "eff-1", value: 2, applied: false });
+    expect(describeRuseEffectEntry(worknesh, entry)).toEqual({
+      text: "Apply Worknesh Combat Ruse (clumsy 2, enfeebled 2) to Worknesh.",
+      done: false,
+    });
+
+    // Apply creates effect; once appliedAt is set, card stays done even if badge later changes.
+    await applyWorkneshRuseEffect(worknesh, entry.value);
+    const alreadyDesc = describeRuseEffectEntry(worknesh, entry);
+    expect(alreadyDesc.done).toBe(true);
+
+    const appliedMsg: RuseMessageLike = {
+      actor: worknesh,
+      flags: { thousands: { ruseEffect: posted[0]!.data, appliedAt: 12345 } },
+      update: vi.fn(async () => undefined),
+    };
+    // Simulate later decay to 1 — previously applied setup card remains done.
+    await applyWorkneshRuseEffect(worknesh, 1);
+    const appliedEntry = ruseEffectEntryFromMessage(appliedMsg)!;
+    expect(appliedEntry.applied).toBe(true);
+    expect(describeRuseEffectEntry(worknesh, appliedEntry).done).toBe(true);
+
+    // A fresh card with value 3 previews an update; a fresh card with value 0 previews removal.
+    const upgradeEntry = ruseEffectEntryFromMessage({
+      actor: worknesh,
+      flags: { thousands: { ruseEffect: { ...posted[0]!.data!, id: "eff-2", value: 3 } } },
+      update: vi.fn(async () => undefined),
+    })!;
+    expect(describeRuseEffectEntry(worknesh, upgradeEntry)).toEqual({
+      text: "Update Worknesh Combat Ruse on Worknesh to clumsy 3, enfeebled 3.",
+      done: false,
+    });
+
+    const removeEntry = ruseEffectEntryFromMessage({
+      actor: worknesh,
+      flags: { thousands: { ruseEffect: { ...posted[0]!.data!, id: "eff-3", value: 0 } } },
+      update: vi.fn(async () => undefined),
+    })!;
+    expect(describeRuseEffectEntry(worknesh, removeEntry)).toEqual({
+      text: "Remove Worknesh Combat Ruse from Worknesh (0 Ruse condition value).",
+      done: false,
+    });
+    await applyWorkneshRuseEffect(worknesh, 0);
+    expect(describeRuseEffectEntry(worknesh, removeEntry).done).toBe(true);
+  });
 });
 
 describe("Combat Ruse Foundry adapter", () => {
   function stubFoundryEnv(opts: {
     isGM: boolean;
     character?: RuseActor | null;
-    controlled?: { actor?: RuseActor | null }[];
-    actors?: RuseActor[];
+    controlled?: { actor?: RuseActor | RuseEffectTarget | null }[];
+    targets?: { actor?: RuseActor | RuseEffectTarget | null }[];
+    placeables?: { actor?: RuseActor | RuseEffectTarget | null }[];
+    actors?: (RuseActor | RuseEffectTarget)[];
     initialState?: StoredRuseState;
     randomID?: () => string;
     dialogResult?: unknown;
@@ -467,6 +727,7 @@ describe("Combat Ruse Foundry adapter", () => {
     const created: {
       content: string;
       whisper: string[];
+      speaker?: { alias?: string };
       flags?: Record<string, Record<string, unknown>>;
     }[] = [];
     const warnings: string[] = [];
@@ -480,7 +741,11 @@ describe("Combat Ruse Foundry adapter", () => {
       s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
     vi.stubGlobal("game", {
-      user: { isGM: opts.isGM, character: opts.character ?? null },
+      user: {
+        isGM: opts.isGM,
+        character: opts.character ?? null,
+        targets: new Set(opts.targets ?? []),
+      },
       actors: opts.actors ?? [],
       settings: {
         register,
@@ -491,11 +756,16 @@ describe("Combat Ruse Foundry adapter", () => {
       },
       modules: { get: () => mod },
     });
-    vi.stubGlobal("canvas", { tokens: { controlled: opts.controlled ?? [] } });
+    vi.stubGlobal("canvas", {
+      tokens: {
+        controlled: opts.controlled ?? [],
+        placeables: opts.placeables ?? opts.controlled ?? [],
+      },
+    });
     vi.stubGlobal("ui", { notifications: { warn: vi.fn((t: string) => warnings.push(t)) } });
     vi.stubGlobal("ChatMessage", {
       create: vi.fn(async (d: (typeof created)[number]) => created.push(d)),
-      getSpeaker: (o?: { alias?: string; actor?: RuseActor }) => ({
+      getSpeaker: (o?: { alias?: string; actor?: { name?: string } }) => ({
         alias: o?.alias ?? o?.actor?.name ?? "Combat Ruse",
       }),
       getWhisperRecipients: () => [{ id: "gm1" }],
@@ -633,6 +903,8 @@ describe("Combat Ruse Foundry adapter", () => {
     expect(dialogContent).not.toContain("16");
     expect(dialogContent).not.toContain('name="action"');
     expect(dialogContent).not.toContain("Record Match Outcome");
+    expect(dialogContent).not.toContain("Post Chapter 3 Ruse Effect");
+    expect(dialogContent).not.toContain("effectTarget");
     expect(dialogContent).not.toContain("adj:set");
     expect(dialogContent).not.toContain("Summary");
     // Roll invoked with edited DC 35 and All skills enabled.
@@ -1012,5 +1284,251 @@ describe("Combat Ruse Foundry adapter", () => {
     await triggerAndApply("adj:reset");
     expect(env.getWorldState().points).toBe(0);
     expect(env.getWorldState().matchOutcome).toBeUndefined();
+  });
+
+  it("exposes GM-only Post Chapter 3 Ruse Effect in /ruse, escapes target names, and applies/replaces/deletes effect-worknesh-combat-ruse via GM Apply Card", async () => {
+    const spellClumsy: RuseEffectItem = {
+      id: "spell-clumsy",
+      type: "condition",
+      system: { slug: "clumsy", badge: { type: "counter", value: 1 } },
+    };
+    const worknesh = makeEffectTarget("w1", 'Worknesh <Boss> & "Champion"', [spellClumsy]);
+    let dialogContent = "";
+    const effectFields = { style: { display: "none" } };
+    let seq = 0;
+
+    // 1. Targeted token (no controlled token) with 12 Ruse Points => clumsy 3, enfeebled 3.
+    const env = stubFoundryEnv({
+      isGM: true,
+      actors: [],
+      targets: [{ actor: worknesh }],
+      initialState: { points: 12 },
+      randomID: () => `eff-card-${++seq}`,
+      onDialog: (config) => {
+        dialogContent = config.content;
+        const listeners: Record<string, () => void> = {};
+        const actionEl = {
+          value: "summary",
+          addEventListener: (ev: string, fn: () => void) => {
+            listeners[ev] = fn;
+          },
+        };
+        const root = {
+          querySelector: (sel: string) => {
+            if (sel === 'select[name="action"]') return actionEl;
+            if (sel === ".thousands-effect-fields") return effectFields;
+            return null;
+          },
+        } as unknown as HTMLElement;
+        config.render?.({}, { element: root });
+        expect(effectFields.style.display).toBe("none");
+        actionEl.value = "effect";
+        listeners.change?.();
+        expect(effectFields.style.display).toBe("");
+        return config.buttons[0]!.callback(
+          {},
+          {
+            form: {
+              elements: {
+                namedItem: (name: string) => (name === "action" ? { value: "effect" } : null),
+              },
+            },
+          },
+        );
+      },
+    });
+
+    await ruse();
+    expect(env.warnings).toEqual([]);
+    expect(dialogContent).toContain('value="effect"');
+    expect(dialogContent).toContain("Post Chapter 3 Ruse Effect");
+    expect(dialogContent).not.toContain("<Boss>");
+    expect(dialogContent).toContain("Worknesh &lt;Boss&gt; &amp; &quot;Champion&quot;");
+
+    expect(env.created).toHaveLength(1);
+    const posted = env.created[0]!;
+    expect(posted.whisper).toEqual(["gm1"]);
+    expect(posted.content).not.toContain("<Boss>");
+    expect(posted.flags?.thousands?.ruseEffect).toEqual({
+      kind: "effect",
+      id: "eff-card-1",
+      value: 3,
+      targetName: worknesh.name,
+      targetId: "w1",
+      targetUuid: "Actor.w1",
+    });
+
+    const clickHandlers: (() => Promise<void>)[] = [];
+    const cardTexts: string[] = [];
+    let buttonCount = 0;
+    vi.stubGlobal("document", {
+      createElement: (tag: string) => ({
+        tag,
+        className: "",
+        textContent: "",
+        type: "",
+        disabled: false,
+        append(...children: { tag?: string; textContent?: string }[]) {
+          if (tag === "div") {
+            for (const c of children) {
+              if (c.tag === "p") cardTexts.push(c.textContent ?? "");
+              if (c.tag === "button") buttonCount++;
+            }
+          }
+        },
+        addEventListener(e: string, fn: () => Promise<void>) {
+          if (e === "click") clickHandlers.push(fn);
+        },
+      }),
+    });
+    const html = { querySelector: () => ({ append: vi.fn() }) } as unknown as HTMLElement;
+
+    const cardMsg: RuseMessageLike = {
+      actor: null, // Forces lookup from targeted/canvas/world actors by targetUuid/targetId.
+      flags: structuredClone(posted.flags ?? {}),
+      update: vi.fn(async (patch: Record<string, unknown>) => {
+        if (typeof patch["flags.thousands.appliedAt"] === "number") {
+          cardMsg.flags.thousands = {
+            ...cardMsg.flags.thousands,
+            appliedAt: patch["flags.thousands.appliedAt"],
+          };
+        }
+      }),
+    };
+
+    // Non-GM player sees nothing on the Chapter 3 effect card.
+    renderRuseCard(cardMsg, html, false);
+    expect(cardTexts).toEqual([]);
+    expect(buttonCount).toBe(0);
+
+    // GM renders card, sees preview + Apply button, clicks Apply -> creates effect value 3.
+    renderRuseCard(cardMsg, html, true);
+    expect(cardTexts.at(-1)).toContain("clumsy 3, enfeebled 3");
+    expect(buttonCount).toBe(1);
+    await clickHandlers.at(-1)?.();
+    expect(getRuseEffectValue(worknesh)).toBe(3);
+    expect(findRuseEffectItems(worknesh)).toHaveLength(1);
+    expect(cardMsg.update).toHaveBeenCalledOnce();
+    expect(worknesh.itemList.some((i) => i.id === "spell-clumsy")).toBe(true);
+
+    // Re-rendering after Apply shows applied state and hides Apply button.
+    renderRuseCard(cardMsg, html, true);
+    expect(cardTexts.at(-1)).toContain("applied");
+    expect(buttonCount).toBe(1);
+
+    // 2. Controlled token with 0 Ruse Points posts a value-0 removal card; clicking Apply deletes only the ruse effect.
+    const envZero = stubFoundryEnv({
+      isGM: true,
+      controlled: [{ actor: worknesh }],
+      initialState: { points: 2 }, // Tier 0 => condition value 0
+      randomID: () => "eff-card-zero",
+      onDialog: (config) =>
+        config.buttons[0]!.callback(
+          {},
+          {
+            form: {
+              elements: {
+                namedItem: (name: string) => (name === "action" ? { value: "effect" } : null),
+              },
+            },
+          },
+        ),
+    });
+    await ruse();
+    expect(envZero.warnings).toEqual([]);
+    const zeroMsg: RuseMessageLike = {
+      actor: worknesh,
+      flags: structuredClone(envZero.created[0]?.flags ?? {}),
+      update: vi.fn(async () => undefined),
+    };
+    renderRuseCard(zeroMsg, html, true);
+    expect(cardTexts.at(-1)).toContain("Remove Worknesh Combat Ruse");
+    await clickHandlers.at(-1)?.();
+    expect(getRuseEffectValue(worknesh)).toBe(0);
+    expect(findRuseEffectItems(worknesh)).toEqual([]);
+    // Unrelated spell clumsy condition remains untouched.
+    expect(worknesh.itemList.map((i) => i.id)).toEqual(["spell-clumsy"]);
+
+    // 3. Warns when GM selects Post Chapter 3 Ruse Effect with no selected or targeted actor.
+    const envNone = stubFoundryEnv({
+      isGM: true,
+      actors: [],
+      initialState: { points: 8 },
+      onDialog: (config) =>
+        config.buttons[0]!.callback(
+          {},
+          {
+            form: {
+              elements: {
+                namedItem: (name: string) => (name === "action" ? { value: "effect" } : null),
+              },
+            },
+          },
+        ),
+    });
+    await ruse();
+    expect(envNone.warnings).toHaveLength(1);
+    expect(envNone.created).toHaveLength(0);
+
+    // 4. Multiple targets (controlled PC + targeted NPC) expose a dropdown with the NPC preferred first.
+    const pcTarget = makeEffectTarget("pc1", "Nia");
+    pcTarget.type = "character";
+    const npcTarget = makeEffectTarget("npc1", "Worknesh");
+    let multiContent = "";
+    const envMulti = stubFoundryEnv({
+      isGM: true,
+      controlled: [{ actor: pcTarget }],
+      targets: [{ actor: npcTarget }],
+      initialState: { points: 16 },
+      randomID: () => "eff-multi",
+      onDialog: (config) => {
+        multiContent = config.content;
+        return config.buttons[0]!.callback(
+          {},
+          {
+            form: {
+              elements: {
+                namedItem: (name: string) => {
+                  if (name === "action") return { value: "effect" };
+                  if (name === "effectTarget") return { value: "0" };
+                  return null;
+                },
+              },
+            },
+          },
+        );
+      },
+    });
+    await ruse();
+    expect(multiContent).toContain('<select name="effectTarget">');
+    expect(multiContent.indexOf("Worknesh")).toBeLessThan(multiContent.indexOf("Nia"));
+    expect(envMulti.created[0]?.flags?.thousands?.ruseEffect).toMatchObject({
+      targetId: "npc1",
+      targetName: "Worknesh",
+      value: 4,
+    });
+
+    // 5. Missing target actor renders an informative message without an Apply button.
+    stubFoundryEnv({ isGM: true, actors: [] });
+    const missingMsg: RuseMessageLike = {
+      actor: null,
+      flags: {
+        thousands: {
+          ruseEffect: {
+            kind: "effect",
+            id: "eff-missing",
+            value: 2,
+            targetName: "Vanished Boss",
+            targetId: "gone-1",
+          },
+        },
+      },
+      update: vi.fn(async () => undefined),
+    };
+    const buttonsBefore = buttonCount;
+    renderRuseCard(missingMsg, html, true);
+    expect(cardTexts.at(-1)).toContain("Vanished Boss");
+    expect(cardTexts.at(-1)).toContain("could not be found");
+    expect(buttonCount).toBe(buttonsBefore);
   });
 });

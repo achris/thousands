@@ -1,4 +1,4 @@
-import { MODULE_ID } from "../constants.js";
+import { MODULE_ID, PF2E_SCHEMA_VERSION } from "../constants.js";
 import {
   BENEFITS,
   BRANCHES,
@@ -14,9 +14,9 @@ import {
   type ProficiencyRank,
 } from "../rules/index.js";
 
+export { PF2E_SCHEMA_VERSION };
 export const PACK_ID = "academia-feats";
 export const MAX_DESCRIPTION_LENGTH = 160;
-export const PF2E_SCHEMA_VERSION = 0.961;
 
 const FP = "Compendium.pf2e.feats-srd.Item.";
 const EP = "Compendium.pf2e.equipment-srd.Item.";
