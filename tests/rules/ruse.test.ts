@@ -13,13 +13,16 @@ import {
   buildWorkneshRuseEffect,
   formatGp,
   formatRuseMatchOutcome,
+  isRuseDecayKind,
   isRuseMatchOutcome,
   isRuseSkill,
   planRuse,
+  planRuseDecay,
   ruseBettingPayoutGp,
   ruseBonusXp,
   ruseCheckDelta,
   ruseConditionValue,
+  ruseDecayAmount,
   ruseMatchDelta,
   rusePoints,
   ruseTier,
@@ -304,6 +307,86 @@ describe("Combat Ruse pure rules", () => {
     // Rejects out-of-range or non-integer badge values.
     for (const bad of [0, -1, 5, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
       expect(() => buildWorkneshRuseEffect(bad)).toThrow(RangeError);
+    }
+  });
+
+  it("computes turn-end decay transitions (-1 normal, -2 critical hit, and deletion at <= 0)", () => {
+    expect(isRuseDecayKind("normal")).toBe(true);
+    expect(isRuseDecayKind("crit")).toBe(true);
+    expect(isRuseDecayKind("other")).toBe(false);
+    expect(ruseDecayAmount("normal")).toBe(1);
+    expect(ruseDecayAmount("crit")).toBe(2);
+
+    // Normal turn-end decay (-1) across 4 -> 3 -> 2 -> 1 -> 0 (delete).
+    expect(planRuseDecay(4, "normal")).toMatchObject({
+      previousValue: 4,
+      amount: 1,
+      nextValue: 3,
+      shouldDelete: false,
+    });
+    expect(planRuseDecay(3, "normal")).toMatchObject({
+      previousValue: 3,
+      amount: 1,
+      nextValue: 2,
+      shouldDelete: false,
+    });
+    expect(planRuseDecay(2, "normal")).toMatchObject({
+      previousValue: 2,
+      amount: 1,
+      nextValue: 1,
+      shouldDelete: false,
+    });
+    const oneNormal = planRuseDecay(1, "normal");
+    expect(oneNormal).toMatchObject({
+      previousValue: 1,
+      amount: 1,
+      nextValue: 0,
+      shouldDelete: true,
+    });
+    expect(oneNormal.summary).toContain("1 → 0");
+
+    // Critical hit turn-end decay (-2) across 4 -> 2, 3 -> 1, 2 -> 0 (delete), 1 -> 0 (delete).
+    const fourCrit = planRuseDecay(4, "crit");
+    expect(fourCrit).toMatchObject({
+      previousValue: 4,
+      amount: 2,
+      nextValue: 2,
+      shouldDelete: false,
+    });
+    expect(fourCrit.summary).toContain("4 → 2");
+
+    expect(planRuseDecay(3, "crit")).toMatchObject({
+      previousValue: 3,
+      amount: 2,
+      nextValue: 1,
+      shouldDelete: false,
+    });
+    const twoCrit = planRuseDecay(2, "crit");
+    expect(twoCrit).toMatchObject({
+      previousValue: 2,
+      amount: 2,
+      nextValue: 0,
+      shouldDelete: true,
+    });
+    expect(twoCrit.summary).toContain("2 → 0");
+
+    const oneCrit = planRuseDecay(1, "crit");
+    expect(oneCrit).toMatchObject({
+      previousValue: 1,
+      amount: 2,
+      nextValue: 0,
+      shouldDelete: true,
+    });
+    expect(oneCrit.summary).toContain("1 → 0");
+
+    // Non-positive or non-finite values clamp to 0 and request deletion.
+    for (const bad of [0, -2, Number.NaN]) {
+      expect(planRuseDecay(bad, "normal")).toMatchObject({
+        previousValue: 0,
+        amount: 1,
+        nextValue: 0,
+        shouldDelete: true,
+      });
     }
   });
 });
